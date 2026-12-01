@@ -12,7 +12,7 @@ import {
   type Row,
   type Selection,
 } from "./rows";
-import type { ConnectionSettings, FileProgress, RulePreset } from "./types";
+import type { ConnectionSettings, FileProgress, RenameOutcome, RulePreset } from "./types";
 import type { MessageSpec } from "./components/Dialog";
 import { baseName } from "./components/ui";
 
@@ -213,7 +213,7 @@ export function useFileList(opts: Options) {
         // 今回は作り直さない行の命名案は、同じフォルダで重ならないよう使用済みとして渡す
         const reserved = rowsRef.current
           .filter((r) => !tids.has(r.file.id) && isNameEditableStatus(r.status) && r.newName.trim() !== "")
-          .map((r) => ({ fileId: r.file.id, path: r.file.path, newName: r.newName }));
+          .map((r) => ({ fileId: r.file.id, path: r.file.path, newName: r.newName, fileKey: r.file.fileKey ?? null }));
         await api.startProposals(
           targets.map((r) => r.file),
           reserved,
@@ -281,7 +281,8 @@ export function useFileList(opts: Options) {
   // ---- 検証 ----
   const issueMap = useMemo(() => {
     const live = rows.filter((r) => isNameEditableStatus(r.status));
-    const dup = findDuplicates(live.map((r) => ({ id: r.file.id, path: r.file.path, newName: r.newName })));
+    // 名前の重複は、実際にリネームする（チェックした）行どうしで調べる。チェックを外した行は名前が変わらない。
+    const dup = findDuplicates(live.filter((r) => r.checked).map((r) => ({ id: r.file.id, path: r.file.path, newName: r.newName })));
     const m = new Map<string, NameIssue[]>();
     for (const r of live) {
       const i = issuesFor(r.newName, r.file.id, dup);
@@ -297,12 +298,35 @@ export function useFileList(opts: Options) {
   const selectableCount = rows.filter(isSelectable).length;
   const allChecked = selectableCount > 0 && rows.filter(isSelectable).every((r) => r.checked);
 
+  /** 履歴から元に戻した結果を一覧に反映する（戻したファイルは元の名前に戻し、命名案を作り直せる状態にする）。 */
+  const applyUndo = useCallback((outcomes: RenameOutcome[]) => {
+    const back = new Map(outcomes.filter((x) => x.to).map((x) => [x.from.toLowerCase(), x.to as string]));
+    if (back.size === 0) return;
+    setRows((prev) =>
+      prev.map((r) => {
+        const to = back.get(r.file.path.toLowerCase());
+        if (!to) return r;
+        const name = baseName(to);
+        return {
+          ...r,
+          file: { ...r.file, path: to, name },
+          status: "idle",
+          newName: "",
+          proposal: undefined,
+          content: undefined,
+          checked: false,
+          message: undefined,
+        };
+      }),
+    );
+  }, []);
+
   // ---- リネーム実行 ----
   const doRename = useCallback(async () => {
     setBusy(true);
     try {
       const res = await api.executeRenames(
-        changing.map((r) => ({ fileId: r.file.id, path: r.file.path, newName: r.newName })),
+        changing.map((r) => ({ fileId: r.file.id, path: r.file.path, newName: r.newName, fileKey: r.file.fileKey ?? null })),
         preset?.name ?? "",
       );
       const byId = new Map(res.outcomes.map((x) => [x.fileId, x]));
@@ -330,6 +354,9 @@ export function useFileList(opts: Options) {
           text: `${ok} 件をリネームし、${ng.length} 件は失敗しました。\n\n${lines.join("\n")}${ng.length > 8 ? `\nほか ${ng.length - 8} 件` : ""}`,
         });
       }
+      if (res.historyError) {
+        o.current.onMessage({ kind: "warn", title: "履歴の保存", text: res.historyError });
+      }
       o.current.onHistoryChanged();
     } catch (e) {
       o.current.onMessage({ kind: "error", title: "リネームの失敗", text: `リネームを実行できませんでした。\n${errorMessage(e)}` });
@@ -356,6 +383,7 @@ export function useFileList(opts: Options) {
     toggleAllChecked,
     removeSelected,
     clearAll,
+    applyUndo,
     selectAll,
     canEdit,
     issueMap,

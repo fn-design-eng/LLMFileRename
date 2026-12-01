@@ -194,6 +194,8 @@ pub enum FileKind {
     Text,
     Dxf,
     Dwg,
+    /// 画像ファイル（TIFF・PNG・JPEG・BMP・GIF・WebP）。画像のまま LLM に送る。
+    Image,
     Unsupported,
 }
 
@@ -211,6 +213,9 @@ pub struct FileEntry {
     pub size: u64,
     /// 更新日時（ローカル時刻、RFC 3339）。
     pub modified: Option<String>,
+    /// ファイルの実体（ボリューム番号とファイル番号）。リネーム時に同じファイルかを確かめる。
+    #[serde(default)]
+    pub file_key: Option<String>,
 }
 
 /// アプリが取り出したファイルの中身。LLM にはこれだけを渡す。
@@ -281,6 +286,9 @@ pub struct RenameRequest {
     pub path: String,
     /// 拡張子を含む新しいファイル名（フォルダは変えない）。
     pub new_name: String,
+    /// 一覧に追加したときのファイルの実体（`FileEntry::file_key`）。違うファイルなら変えない。
+    #[serde(default)]
+    pub file_key: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -311,6 +319,9 @@ pub struct RenameBatch {
 pub struct RenamedPair {
     pub from: String,
     pub to: String,
+    /// リネームしたファイルの実体（取り消すときに同じファイルかを確かめる。古い履歴には無い）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_key: Option<String>,
 }
 
 #[cfg(test)]

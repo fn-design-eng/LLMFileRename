@@ -5,6 +5,9 @@
 #![allow(dead_code)]
 
 mod cad;
+mod image;
+
+pub use image::RegionSource;
 mod office;
 mod pdf;
 mod text;
@@ -30,6 +33,7 @@ pub fn classify(extension: &str) -> FileKind {
         "pdf" => FileKind::Pdf,
         "dxf" => FileKind::Dxf,
         "dwg" => FileKind::Dwg,
+        "png" | "jpg" | "jpeg" | "tif" | "tiff" | "bmp" | "gif" | "webp" => FileKind::Image,
         _ => FileKind::Unsupported,
     }
 }
@@ -44,6 +48,7 @@ pub fn extract(path: &Path, kind: FileKind, options: &ExtractOptions) -> Result<
         FileKind::Pdf => pdf::extract(path, options)?,
         FileKind::Dxf => cad::extract(path, false, options)?,
         FileKind::Dwg => cad::extract(path, true, options)?,
+        FileKind::Image => image::extract(path, options)?,
         FileKind::Unsupported => return Err(unsupported_message(path)),
     };
     Ok(raw.finish(options.max_chars))

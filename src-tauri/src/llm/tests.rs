@@ -49,7 +49,7 @@ fn codex(model: Option<&str>, effort: Option<&str>) -> ConnectionSettings {
 }
 
 fn input(marker: &str, images: usize) -> ProposalInput {
-    ProposalInput { prompt: format!("MODE:{marker} 渡された内容だけを根拠に命名案を登録してください。"), images: vec![b"png".to_vec(); images] }
+    ProposalInput { prompt: format!("MODE:{marker} 渡された内容だけを根拠に命名案を登録してください。"), images: vec![b"png".to_vec(); images], region_source: None }
 }
 
 #[tokio::test]
@@ -232,7 +232,7 @@ async fn live_propose(settings: ConnectionSettings) -> RawProposal {
     let mut agent = Agent::start(&settings).await.expect("start");
     let prompt = std::env::var("LLMFR_LIVE_PROMPT").unwrap_or_else(|_| LIVE_PROMPT.into());
     let proposal = agent
-        .propose(ProposalInput { prompt, images: Vec::new() }, &CancellationToken::new())
+        .propose(ProposalInput { prompt, images: Vec::new(), region_source: None }, &CancellationToken::new())
         .await
         .expect("propose");
     agent.shutdown().await;

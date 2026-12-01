@@ -448,7 +448,7 @@ function Shell({ initial }: { initial: AppState }) {
         <SettingsDialog settings={settings} onApply={applySettings} onClose={() => setDialog(null)} onMessage={showMessage} />
       )}
       {dialog === "history" && (
-        <HistoryDialog refreshKey={historyKey} onClose={() => setDialog(null)} onMessage={showMessage} onStatus={onStatus} />
+        <HistoryDialog refreshKey={historyKey} onClose={() => setDialog(null)} onMessage={showMessage} onStatus={onStatus} onUndone={list.applyUndo} />
       )}
       {dialog === "about" && <AboutDialog version={initial.version} onClose={() => setDialog(null)} />}
       {dialog === "rename" && (

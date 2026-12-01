@@ -196,9 +196,22 @@ pub(crate) fn extract_excel(path: &Path, options: &ExtractOptions) -> Result<Raw
 
 fn cell_text(data: &Data) -> String {
     match data {
-        Data::DateTime(dt) if dt.is_datetime() => excel_serial_to_text(dt.as_f64()),
+        // as_datetime はブックの日付システム（1900 年／1904 年）を考慮して変換する。
+        Data::DateTime(dt) if dt.is_datetime() => match dt.as_datetime() {
+            Some(datetime) => datetime_text(datetime),
+            None => excel_serial_to_text(dt.as_f64()),
+        },
         Data::Float(f) if f.fract() == 0.0 && f.abs() < 1e15 => format!("{}", *f as i64),
         other => other.to_string(),
+    }
+}
+
+fn datetime_text(datetime: chrono::NaiveDateTime) -> String {
+    use chrono::Timelike;
+    if datetime.hour() == 0 && datetime.minute() == 0 {
+        datetime.format("%Y-%m-%d").to_string()
+    } else {
+        datetime.format("%Y-%m-%d %H:%M").to_string()
     }
 }
 
@@ -220,6 +233,17 @@ fn excel_serial_to_text(serial: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn excel_dates_follow_the_1904_system() {
+        use calamine::{ExcelDateTime, ExcelDateTimeType};
+        let in_1900 = Data::DateTime(ExcelDateTime::new(46113.0, ExcelDateTimeType::DateTime, false));
+        let in_1904 = Data::DateTime(ExcelDateTime::new(46113.0 - 1462.0, ExcelDateTimeType::DateTime, true));
+        assert_eq!(cell_text(&in_1900), "2026-04-01");
+        assert_eq!(cell_text(&in_1904), "2026-04-01");
+        let with_time = Data::DateTime(ExcelDateTime::new(46113.5, ExcelDateTimeType::DateTime, false));
+        assert_eq!(cell_text(&with_time), "2026-04-01 12:00");
+    }
     use crate::extract::extract;
     use crate::model::FileKind;
     use std::io::Write;

@@ -83,6 +83,7 @@ export type FileKind =
   | "text"
   | "dxf"
   | "dwg"
+  | "image"
   | "unsupported";
 
 export interface FileEntry {
@@ -93,6 +94,8 @@ export interface FileEntry {
   kind: FileKind;
   size: number;
   modified: string | null;
+  /** ファイルの実体（ボリューム番号とファイル番号）。リネーム時に同じファイルかを確かめる */
+  fileKey?: string | null;
 }
 
 export interface MetaField {
@@ -112,6 +115,7 @@ export interface Proposal {
   fileId: string;
   stem: string;
   newName: string;
+  fileKey?: string | null;
   reason: string;
   confidence: number;
   model: string | null;
@@ -140,6 +144,7 @@ export interface RenameOutcome {
 export interface RenamedPair {
   from: string;
   to: string;
+  fileKey?: string | null;
 }
 
 export interface RenameBatch {

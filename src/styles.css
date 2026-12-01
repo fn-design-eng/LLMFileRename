@@ -720,16 +720,22 @@ pre:focus-visible {
   height: 72px;
   resize: vertical;
 }
+/* ラジオボタン・チェックボックス（13px）と文字（12px）の上端をそろえる。
+   中央ぞろえだと 0.5px などの半端が出て、置かれた場所や表示倍率によって丸め方が変わり、上下にずれて見える。
+   行の高さ 16px のとき MS ゴシック 12px の文字は上から 2px の位置に来るので、ボタンも 2px 下げて上端を一致させる。 */
 label.check {
   display: inline-flex;
-  align-items: center;
+  align-items: flex-start;
   gap: 5px;
+  height: 16px;
+  line-height: 16px;
 }
-/* 既定の余白（上 3px・下 0）があると、ラジオボタン・チェックボックスが文字より下にずれる */
 label.check > input[type="radio"],
 label.check > input[type="checkbox"] {
   flex: none;
-  margin: 0 0 0 2px;
+  width: 13px;
+  height: 13px;
+  margin: 2px 0 0 2px;
 }
 .field-label {
   display: block;

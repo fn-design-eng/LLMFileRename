@@ -128,7 +128,7 @@ MCP サーバー `llmfr` のツール `propose_filename` を 1 回だけ呼ん�
     }
     if content.image_count > 0 {
         p.push_str(&format!(
-            "- 文字を取り出せないページの画像を {} 枚添付しています。\n",
+            "- 画像を {} 枚添付しています（画像ファイル、または文字を取り出せないページ）。画像に書かれた文字も読み取って使ってください。\n",
             content.image_count
         ));
     }
@@ -271,6 +271,7 @@ mod tests {
             kind: FileKind::Pdf,
             size: 10,
             modified: Some("2026-04-01T09:00:00+09:00".into()),
+            file_key: None,
         }
     }
 

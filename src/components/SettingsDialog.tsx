@@ -21,7 +21,7 @@ function NumRow(props: {
   max: number;
   onChange: (v: number) => void;
 }) {
-  const invalid = !(props.value >= props.min && props.value <= props.max);
+  const invalid = !(Number.isInteger(props.value) && props.value >= props.min && props.value <= props.max);
   return (
     <>
       <label htmlFor={props.id}>{props.label}</label>
@@ -32,13 +32,14 @@ function NumRow(props: {
           type="number"
           min={props.min}
           max={props.max}
+          step={1}
           value={Number.isFinite(props.value) ? props.value : ""}
           aria-invalid={invalid || undefined}
           aria-describedby={`${props.id}-hint`}
           onChange={(e) => props.onChange(e.target.value === "" ? NaN : Number(e.target.value))}
         />{" "}
         <span id={`${props.id}-hint`} className={invalid ? "error-text" : "hint"}>
-          {invalid ? `${props.min}〜${props.max} の範囲で入力してください` : (props.hint ?? `${props.min}〜${props.max}`)}
+          {invalid ? `${props.min}〜${props.max} の整数を入力してください` : (props.hint ?? `${props.min}〜${props.max}`)}
         </span>
       </div>
     </>
@@ -135,6 +136,7 @@ export default function SettingsDialog(props: Props) {
   };
 
   const valid =
+    [settings.timeoutSecs, settings.maxChars, settings.maxImages, settings.concurrency].every(Number.isInteger) &&
     settings.timeoutSecs >= 10 &&
     settings.timeoutSecs <= 1800 &&
     settings.maxChars >= 500 &&
