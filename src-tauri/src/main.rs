@@ -103,9 +103,17 @@ async fn check_connection(settings: ConnectionSettings) -> ConnectionCheck {
     llm::check_connection(&settings).await
 }
 
+/// アダプターからモデル一覧を取り直し、接続先ごとに保存する。
 #[tauri::command]
-async fn load_models(settings: ConnectionSettings) -> Result<ModelCatalog, String> {
-    llm::load_models(&settings).await
+async fn load_models(settings: ConnectionSettings, state: State<'_, AppState>) -> Result<settings::CachedCatalog, String> {
+    let catalog: ModelCatalog = llm::load_models(&settings).await?;
+    state.store.save_catalog(&settings, &catalog)
+}
+
+/// 前回取得したモデル一覧（無ければ null）。
+#[tauri::command]
+fn cached_models(settings: ConnectionSettings, state: State<'_, AppState>) -> Option<settings::CachedCatalog> {
+    state.store.cached_catalog(&settings)
 }
 
 // ---------------------------------------------------------------------------
@@ -322,6 +330,7 @@ async fn worker(
             match llm::Agent::start(settings).await {
                 Ok(started) => agent = Some(started),
                 Err(message) => {
+                    fail_rest_if_setting_error(&app, &queue, &message);
                     emit(&app, FileProgress::Failed { file_id: file.id.clone(), message });
                     continue;
                 }
@@ -355,6 +364,7 @@ async fn worker(
                 ),
             },
             Err(message) => {
+                fail_rest_if_setting_error(&app, &queue, &message);
                 emit(&app, FileProgress::Failed { file_id: file.id.clone(), message });
                 // タイムアウトや中止の後は状態が不確かなので、次のファイルでは起動し直す。
                 if let Some(old) = agent.take() {
@@ -365,6 +375,22 @@ async fn worker(
     }
     if let Some(agent) = agent {
         agent.shutdown().await;
+    }
+}
+
+/// 選んだモデル・推論強度が使えなくなっている場合は、どのファイルでも同じ結果になるので、
+/// 残りのファイルを同じ理由で失敗にして処理を止める。
+fn is_setting_error(message: &str) -> bool {
+    message.starts_with("選択中のモデル") || message.starts_with("選択中の推論強度")
+}
+
+fn fail_rest_if_setting_error(app: &AppHandle, queue: &Mutex<VecDeque<FileEntry>>, message: &str) {
+    if !is_setting_error(message) {
+        return;
+    }
+    let rest: Vec<FileEntry> = queue.lock().unwrap().drain(..).collect();
+    for file in rest {
+        emit(app, FileProgress::Failed { file_id: file.id, message: message.to_owned() });
     }
 }
 
@@ -467,6 +493,7 @@ fn main() {
             export_presets,
             check_connection,
             load_models,
+            cached_models,
             add_paths,
             start_proposals,
             cancel_proposals,
@@ -504,7 +531,11 @@ mod pipeline_tests {
             Err(e) => panic!("EXTRACT ERROR: {e}"),
         };
         println!("EXTRACT ok: chars={} images={} notes={:?}", content.text.chars().count(), content.images.len(), content.notes);
-        let preset = rules::builtin_presets().remove(0);
+        for m in content.metadata.iter().take(30) {
+            println!("META {} = {}", m.key, m.value);
+        }
+        let index: usize = std::env::var("LLMFR_DEBUG_PRESET").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+        let preset = rules::builtin_presets().remove(index);
         let mut agent = llm::Agent::start(&settings).await.expect("start");
         let input = llm::ProposalInput { prompt: rules::build_prompt(&preset, &file, &content), images: content.images.clone() };
         let result = agent.propose(input, &CancellationToken::new()).await;

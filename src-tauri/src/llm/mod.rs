@@ -5,6 +5,7 @@
 #![allow(dead_code)]
 
 mod acp;
+mod codexhome;
 mod login;
 mod mcp;
 mod models;

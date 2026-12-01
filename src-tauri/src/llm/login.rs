@@ -62,12 +62,20 @@ struct CliOutput {
 }
 
 /// `cmd /c <program> <args>` で CLI を実行する（`.cmd` 形式の導入でも動くように）。
-async fn run_cli(program: &str, args: &[&str], removed_env: &[&str]) -> Result<CliOutput, String> {
+async fn run_cli(
+    program: &str,
+    args: &[&str],
+    removed_env: &[&str],
+    set_env: &[(&str, &std::path::Path)],
+) -> Result<CliOutput, String> {
     let mut command = Command::new("cmd.exe");
     hide_console(&mut command);
     command.args(["/d", "/c", program]).args(args);
     for variable in removed_env {
         command.env_remove(variable);
+    }
+    for (name, value) in set_env {
+        command.env(name, value);
     }
     let output = timeout(
         CHECK_TIMEOUT,
@@ -105,7 +113,7 @@ fn ok(message: impl Into<String>) -> ConnectionCheck {
 
 async fn check_claude() -> ConnectionCheck {
     // アダプターに渡すのと同じ環境（API キー系なし）で状態を見る。
-    match run_cli("claude", &["auth", "status"], CLAUDE_REMOVED_ENV).await {
+    match run_cli("claude", &["auth", "status"], CLAUDE_REMOVED_ENV, &[]).await {
         Ok(output) => judge_claude(&output.text),
         Err(error) => ng(format!("{error} Claude Code がインストールされているか確認してください。")),
     }
@@ -135,7 +143,14 @@ fn judge_claude(text: &str) -> ConnectionCheck {
 }
 
 async fn check_codex() -> ConnectionCheck {
-    match run_cli("codex", &["login", "status"], CODEX_REMOVED_ENV).await {
+    // アプリ専用の CODEX_HOME（通常側のログイン情報を取り込んだもの）で状態を見る。
+    let home = match super::codexhome::acquire() {
+        Ok(home) => home,
+        Err(message) => return ng(message),
+    };
+    let result = run_cli("codex", &["login", "status"], CODEX_REMOVED_ENV, &[("CODEX_HOME", &home)]).await;
+    super::codexhome::release();
+    match result {
         Ok(output) => judge_codex(&output.text),
         Err(error) => ng(format!("{error} Codex CLI がインストールされているか確認してください。")),
     }
@@ -175,6 +190,7 @@ async fn check_bedrock(settings: &ConnectionSettings) -> ConnectionCheck {
         "aws",
         &["sts", "get-caller-identity", "--profile", &bedrock.profile, "--region", &bedrock.region, "--output", "json"],
         AWS_REMOVED_ENV,
+        &[],
     )
     .await;
     match result {
