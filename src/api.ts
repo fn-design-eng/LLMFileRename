@@ -1,0 +1,61 @@
+import { invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import type {
+  AppState,
+  ConnectionCheck,
+  ConnectionSettings,
+  FileEntry,
+  FileProgress,
+  FinishedEvent,
+  ModelCatalog,
+  RenameBatch,
+  RenameOutcome,
+  RenameRequest,
+  RulePreset,
+} from "./types";
+
+/** invoke の失敗を表示用の文字列にする。 */
+export function errorMessage(e: unknown): string {
+  if (typeof e === "string") return e;
+  if (e instanceof Error) return e.message;
+  try {
+    return JSON.stringify(e);
+  } catch {
+    return String(e);
+  }
+}
+
+export const api = {
+  getState: () => invoke<AppState>("get_state"),
+  saveSettings: (settings: ConnectionSettings) => invoke<void>("save_settings", { settings }),
+  savePresets: (presets: RulePreset[], selectedPresetId: string) =>
+    invoke<void>("save_presets", { presets, selectedPresetId }),
+  importPresets: (path: string) => invoke<RulePreset[]>("import_presets", { path }),
+  exportPresets: (path: string, presets: RulePreset[]) =>
+    invoke<void>("export_presets", { path, presets }),
+  checkConnection: (settings: ConnectionSettings) =>
+    invoke<ConnectionCheck>("check_connection", { settings }),
+  loadModels: (settings: ConnectionSettings) => invoke<ModelCatalog>("load_models", { settings }),
+  addPaths: (paths: string[], recursive: boolean) =>
+    invoke<FileEntry[]>("add_paths", { paths, recursive }),
+  startProposals: (files: FileEntry[], preset: RulePreset, settings: ConnectionSettings) =>
+    invoke<void>("start_proposals", { files, preset, settings }),
+  cancelProposals: () => invoke<void>("cancel_proposals"),
+  previewPrompt: (file: FileEntry | null, preset: RulePreset) =>
+    invoke<string>("preview_prompt", { file, preset }),
+  executeRenames: (requests: RenameRequest[], presetName: string) =>
+    invoke<{ batch: RenameBatch | null; outcomes: RenameOutcome[] }>("execute_renames", {
+      requests,
+      presetName,
+    }),
+  listHistory: () => invoke<RenameBatch[]>("list_history"),
+  undoBatch: (id: string) => invoke<RenameOutcome[]>("undo_batch", { id }),
+};
+
+export function onProgress(cb: (p: FileProgress) => void): Promise<UnlistenFn> {
+  return listen<FileProgress>("rename://progress", (e) => cb(e.payload));
+}
+
+export function onFinished(cb: (p: FinishedEvent) => void): Promise<UnlistenFn> {
+  return listen<FinishedEvent>("rename://finished", (e) => cb(e.payload));
+}

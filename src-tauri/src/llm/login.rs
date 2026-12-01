@@ -1,0 +1,230 @@
+//! ログイン状態の確認。サブスク以外（API キー課金）で動かさないための関門。
+
+use std::{process::Stdio, time::Duration};
+
+use serde_json::Value;
+use tokio::{process::Command, time::timeout};
+
+use crate::model::{ConnectionCheck, ConnectionSettings, Provider};
+
+const CHECK_TIMEOUT: Duration = Duration::from_secs(25);
+
+/// サブスク接続で子プロセスから必ず外す環境変数（API 課金・別経路に切り替わるもの）。
+pub(crate) const CLAUDE_REMOVED_ENV: &[&str] = &[
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_MANTLE",
+    "CLAUDE_CODE_USE_VERTEX",
+    "CLAUDE_CODE_USE_FOUNDRY",
+    "CLAUDE_CODE_USE_GATEWAY",
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_BASE_URL",
+    "ANTHROPIC_BEDROCK_BASE_URL",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR",
+    "CLAUDE_CODE_EFFORT_LEVEL",
+    "MAX_THINKING_TOKENS",
+];
+
+pub(crate) const CODEX_REMOVED_ENV: &[&str] = &["OPENAI_API_KEY", "CODEX_API_KEY", "OPENAI_BASE_URL"];
+
+/// Bedrock 接続で外す、AWS の別経路の認証情報。
+pub(crate) const AWS_REMOVED_ENV: &[&str] = &[
+    "AWS_ACCESS_KEY_ID",
+    "AWS_SECRET_ACCESS_KEY",
+    "AWS_SESSION_TOKEN",
+    "AWS_SECURITY_TOKEN",
+    "AWS_BEARER_TOKEN_BEDROCK",
+    "AWS_WEB_IDENTITY_TOKEN_FILE",
+    "AWS_ROLE_ARN",
+    "AWS_ROLE_SESSION_NAME",
+    "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+    "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+    "AWS_CONTAINER_AUTHORIZATION_TOKEN",
+    "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE",
+    "AWS_ENDPOINT_URL",
+    "AWS_ENDPOINT_URL_BEDROCK",
+    "AWS_ENDPOINT_URL_BEDROCK_RUNTIME",
+    "AWS_STS_ENDPOINT_URL",
+    "ANTHROPIC_BEDROCK_BASE_URL",
+];
+
+pub(crate) fn hide_console(command: &mut Command) {
+    #[cfg(windows)]
+    command.creation_flags(0x0800_0000);
+    #[cfg(not(windows))]
+    let _ = command;
+}
+
+struct CliOutput {
+    success: bool,
+    text: String,
+}
+
+/// `cmd /c <program> <args>` で CLI を実行する（`.cmd` 形式の導入でも動くように）。
+async fn run_cli(program: &str, args: &[&str], removed_env: &[&str]) -> Result<CliOutput, String> {
+    let mut command = Command::new("cmd.exe");
+    hide_console(&mut command);
+    command.args(["/d", "/c", program]).args(args);
+    for variable in removed_env {
+        command.env_remove(variable);
+    }
+    let output = timeout(
+        CHECK_TIMEOUT,
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .map_err(|_| format!("`{program}` の応答がありませんでした（{}秒）。", CHECK_TIMEOUT.as_secs()))?
+    .map_err(|error| format!("`{program}` を実行できません ({error})"))?;
+    let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+    text.push('\n');
+    text.push_str(&String::from_utf8_lossy(&output.stderr));
+    Ok(CliOutput { success: output.status.success(), text })
+}
+
+pub async fn check(settings: &ConnectionSettings) -> ConnectionCheck {
+    match settings.provider {
+        Provider::ClaudeSubscription => check_claude().await,
+        Provider::ChatGptSubscription => check_codex().await,
+        Provider::ClaudeBedrock => check_bedrock(settings).await,
+    }
+}
+
+fn ng(message: impl Into<String>) -> ConnectionCheck {
+    ConnectionCheck { ok: false, message: message.into() }
+}
+
+fn ok(message: impl Into<String>) -> ConnectionCheck {
+    ConnectionCheck { ok: true, message: message.into() }
+}
+
+async fn check_claude() -> ConnectionCheck {
+    // アダプターに渡すのと同じ環境（API キー系なし）で状態を見る。
+    match run_cli("claude", &["auth", "status"], CLAUDE_REMOVED_ENV).await {
+        Ok(output) => judge_claude(&output.text),
+        Err(error) => ng(format!("{error} Claude Code がインストールされているか確認してください。")),
+    }
+}
+
+fn judge_claude(text: &str) -> ConnectionCheck {
+    let json = text
+        .find('{')
+        .zip(text.rfind('}'))
+        .and_then(|(start, end)| serde_json::from_str::<Value>(&text[start..=end]).ok());
+    let Some(status) = json else {
+        return ng("Claude のログイン状態を読み取れませんでした。ターミナルで `claude auth login` を実行してください。");
+    };
+    if status["loggedIn"] != true {
+        return ng("Claude にサインインしていません。ターミナルで `claude auth login` を実行し、claude.ai アカウントでサインインしてください。");
+    }
+    let method = status["authMethod"].as_str().unwrap_or("");
+    if method != "claude.ai" {
+        return ng(format!(
+            "Claude が claude.ai のサブスクではなく「{method}」でサインインしています（API 料金が発生する可能性があります）。`claude auth login` で claude.ai アカウントにサインインし直してください。"
+        ));
+    }
+    match status["subscriptionType"].as_str() {
+        Some(plan) => ok(format!("Claude にサインイン済みです（claude.ai サブスク・{plan}）。")),
+        None => ok("Claude にサインイン済みです（claude.ai サブスク）。"),
+    }
+}
+
+async fn check_codex() -> ConnectionCheck {
+    match run_cli("codex", &["login", "status"], CODEX_REMOVED_ENV).await {
+        Ok(output) => judge_codex(&output.text),
+        Err(error) => ng(format!("{error} Codex CLI がインストールされているか確認してください。")),
+    }
+}
+
+fn judge_codex(text: &str) -> ConnectionCheck {
+    if text.contains("Logged in using ChatGPT") {
+        ok("Codex にサインイン済みです（ChatGPT アカウント）。")
+    } else if text.to_ascii_lowercase().contains("api key") {
+        ng("Codex が API キーでサインインしています（API 料金が発生します）。ChatGPT アカウントでサインインしてください: codex login")
+    } else {
+        ng("Codex にサインインしていません。ChatGPT アカウントでサインインしてください: codex login")
+    }
+}
+
+/// Bedrock の設定値を検証する。
+pub(crate) fn validate_bedrock(settings: &ConnectionSettings) -> Result<(), String> {
+    let bedrock = &settings.bedrock;
+    if bedrock.profile.trim().is_empty() {
+        return Err("AWS プロファイル名を入力してください。".into());
+    }
+    if bedrock.region.trim().is_empty() {
+        return Err("AWS リージョンを入力してください。".into());
+    }
+    if bedrock.model_ids.iter().all(|id| id.trim().is_empty()) && settings.model.is_none() {
+        return Err("Bedrock のモデル ID を 1 つ以上登録してください。".into());
+    }
+    Ok(())
+}
+
+async fn check_bedrock(settings: &ConnectionSettings) -> ConnectionCheck {
+    if let Err(message) = validate_bedrock(settings) {
+        return ng(message);
+    }
+    let bedrock = &settings.bedrock;
+    let result = run_cli(
+        "aws",
+        &["sts", "get-caller-identity", "--profile", &bedrock.profile, "--region", &bedrock.region, "--output", "json"],
+        AWS_REMOVED_ENV,
+    )
+    .await;
+    match result {
+        Ok(output) if output.success => ok(format!("AWS プロファイル「{}」で認証できました。", bedrock.profile)),
+        Ok(output) => {
+            let lower = output.text.to_ascii_lowercase();
+            if lower.contains("is not recognized") || lower.contains("not found") && lower.contains("aws") {
+                ok("設定値を確認しました（AWS CLI が見つからないため、ログイン状態は確認していません）。")
+            } else if lower.contains("sso") || lower.contains("expired") || lower.contains("token") {
+                ng(format!(
+                    "AWS SSO のログインが必要です。ターミナルで `aws sso login --profile {}` を実行してください。",
+                    bedrock.profile
+                ))
+            } else if lower.contains("could not be found") || lower.contains("profile") {
+                ng(format!("AWS プロファイル「{}」が見つかりません。設定を確認してください。", bedrock.profile))
+            } else {
+                ng("AWS の認証を確認できませんでした。プロファイルとログイン状態を確認してください。")
+            }
+        }
+        Err(error) => ng(error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn claude_requires_subscription_login() {
+        assert!(judge_claude(r#"{"loggedIn":true,"authMethod":"claude.ai","subscriptionType":"pro"}"#).ok);
+        assert!(!judge_claude(r#"{"loggedIn":true,"authMethod":"api_key"}"#).ok);
+        assert!(!judge_claude(r#"{"loggedIn":false}"#).ok);
+        assert!(!judge_claude("garbage").ok);
+    }
+
+    #[test]
+    fn codex_requires_chatgpt_login() {
+        assert!(judge_codex("Logged in using ChatGPT").ok);
+        assert!(!judge_codex("Logged in using an API key - sk-***").ok);
+        assert!(!judge_codex("Not logged in").ok);
+    }
+
+    #[test]
+    fn bedrock_settings_are_validated() {
+        let mut settings = ConnectionSettings { provider: Provider::ClaudeBedrock, ..Default::default() };
+        assert!(validate_bedrock(&settings).is_err());
+        settings.bedrock.profile = "p".into();
+        settings.bedrock.region = "us-east-1".into();
+        assert!(validate_bedrock(&settings).is_err());
+        settings.bedrock.model_ids = vec!["m".into()];
+        assert!(validate_bedrock(&settings).is_ok());
+    }
+}

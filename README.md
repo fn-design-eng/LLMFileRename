@@ -1,0 +1,37 @@
+# LLMFileRename
+
+ファイルの中身を LLM（Claude・ChatGPT）に読ませ、ユーザーが決めたルールに沿ってファイル名を付け直す Windows 用アプリです。
+
+## できること
+
+- PDF・Word・Excel・PowerPoint・テキスト・DXF・DWG の中身をアプリで取り出し、LLM に命名案を作らせます。
+- 命名ルール（例: `{日付}_{取引先}_{書類の種類}_{件名}`）、日付の形式、追加の指示、命名例をプリセットとして保存できます。
+- 命名案は一覧で確認・編集してから実行します。実行した内容は履歴に残り、元に戻せます。
+
+## LLM の接続
+
+アプリ → ACP（Agent Client Protocol）→ LLM → MCP（Model Context Protocol）→ アプリ の経路で命名案を受け取ります。
+LLM に渡すのはアプリが取り出した本文と画像だけで、LLM にはファイル操作を許可しません。
+
+| 接続先 | 必要なもの | 料金 |
+|---|---|---|
+| Claude サブスク | Node.js、`npm install -g @agentclientprotocol/claude-agent-acp`、Claude Code へのサインイン（`claude auth status` で確認） | サブスクの利用枠 |
+| ChatGPT サブスク | Node.js、`npm install -g @agentclientprotocol/codex-acp`、Codex CLI への ChatGPT サインイン（`codex login status` で確認） | サブスクの利用枠 |
+| Claude（Amazon Bedrock） | 上記の Claude 用アダプター、AWS CLI の SSO プロファイル（`aws sso login --profile <名前>`） | AWS の利用料 |
+
+サブスク接続では API キーの環境変数をアダプターに渡さず、サインイン方式がサブスクであることを確認してから実行します。
+
+## 起動
+
+`LLMFileRename.exe` と同じフォルダに `pdfium.dll` を置きます（PDF の読み取りに使います）。
+
+## 開発
+
+Rust（MSVC）、Node.js 22 以降、WebView2 を使います。
+
+```powershell
+npm ci
+npm run tauri dev
+```
+
+テストは `cargo test`（`src-tauri` で実行）と `npm test` です。PDF のテストには環境変数 `LLMFR_PDFIUM_DLL` に pdfium.dll の絶対パスを設定します。

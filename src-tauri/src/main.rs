@@ -1,0 +1,460 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod extract;
+mod llm;
+mod model;
+mod rename;
+mod rules;
+mod settings;
+
+use std::{
+    collections::VecDeque,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+};
+
+use model::{
+    ConnectionCheck, ConnectionSettings, ExtractedContent, FileEntry, FileKind, FileProgress,
+    ModelCatalog, Proposal, RenameBatch, RenameOutcome, RenameRequest, RulePreset,
+};
+use serde::Serialize;
+use settings::{PresetFile, Store};
+use tauri::{AppHandle, Emitter, Manager, State};
+use tokio_util::sync::CancellationToken;
+
+const PROGRESS_EVENT: &str = "rename://progress";
+const FINISHED_EVENT: &str = "rename://finished";
+
+struct AppState {
+    store: Store,
+    /// 実行中の命名処理（中止用）。
+    running: Mutex<Option<CancellationToken>>,
+    /// exe と同じフォルダの pdfium.dll（無ければ None）。
+    pdfium_dll: Option<PathBuf>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct InitialState {
+    settings: ConnectionSettings,
+    presets: Vec<RulePreset>,
+    selected_preset_id: String,
+    version: String,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Finished {
+    cancelled: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ExecuteResult {
+    batch: Option<RenameBatch>,
+    outcomes: Vec<RenameOutcome>,
+}
+
+// ---------------------------------------------------------------------------
+// 設定・プリセット
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+fn get_state(app: AppHandle, state: State<'_, AppState>) -> InitialState {
+    let presets = state.store.load_presets();
+    InitialState {
+        settings: state.store.load_settings(),
+        presets: presets.presets,
+        selected_preset_id: presets.selected_preset_id,
+        version: app.package_info().version.to_string(),
+    }
+}
+
+#[tauri::command]
+fn save_settings(settings: ConnectionSettings, state: State<'_, AppState>) -> Result<(), String> {
+    state.store.save_settings(&settings)
+}
+
+#[tauri::command]
+fn save_presets(
+    presets: Vec<RulePreset>,
+    selected_preset_id: String,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    state.store.save_presets(&PresetFile { presets, selected_preset_id })
+}
+
+#[tauri::command]
+fn import_presets(path: String) -> Result<Vec<RulePreset>, String> {
+    settings::import_presets(Path::new(&path))
+}
+
+#[tauri::command]
+fn export_presets(path: String, presets: Vec<RulePreset>) -> Result<(), String> {
+    settings::export_presets(Path::new(&path), &presets)
+}
+
+// ---------------------------------------------------------------------------
+// 接続
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+async fn check_connection(settings: ConnectionSettings) -> ConnectionCheck {
+    llm::check_connection(&settings).await
+}
+
+#[tauri::command]
+async fn load_models(settings: ConnectionSettings) -> Result<ModelCatalog, String> {
+    llm::load_models(&settings).await
+}
+
+// ---------------------------------------------------------------------------
+// ファイル
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+async fn add_paths(paths: Vec<String>, recursive: bool) -> Result<Vec<FileEntry>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut entries = Vec::new();
+        for path in paths {
+            collect(Path::new(&path), recursive, true, &mut entries);
+        }
+        entries
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+fn collect(path: &Path, recursive: bool, top: bool, out: &mut Vec<FileEntry>) {
+    let Ok(meta) = std::fs::metadata(path) else { return };
+    if meta.is_dir() {
+        if !top && !recursive {
+            return;
+        }
+        let Ok(read) = std::fs::read_dir(path) else { return };
+        let mut children: Vec<_> = read.flatten().map(|e| e.path()).collect();
+        children.sort();
+        for child in children {
+            collect(&child, recursive, false, out);
+        }
+        return;
+    }
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    // 処理中の一時ファイルや Office のロックファイルは除く。
+    if name.starts_with(".llmfr-") || name.starts_with("~$") {
+        return;
+    }
+    let extension = path
+        .extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    let modified = meta
+        .modified()
+        .ok()
+        .map(|t| chrono::DateTime::<chrono::Local>::from(t).to_rfc3339());
+    out.push(FileEntry {
+        id: uuid::Uuid::new_v4().to_string(),
+        path: std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()).to_string_lossy().into_owned(),
+        kind: extract::classify(&extension),
+        name,
+        extension,
+        size: meta.len(),
+        modified,
+    });
+}
+
+// ---------------------------------------------------------------------------
+// 命名案の作成
+// ---------------------------------------------------------------------------
+
+fn extract_options(settings: &ConnectionSettings, state: &AppState) -> extract::ExtractOptions {
+    extract::ExtractOptions {
+        max_chars: settings.max_chars.max(200),
+        max_images: settings.max_images,
+        pdfium_dll: state.pdfium_dll.clone(),
+    }
+}
+
+async fn extract_file(file: &FileEntry, options: extract::ExtractOptions) -> Result<ExtractedContent, String> {
+    if file.kind == FileKind::Unsupported {
+        return Err("この形式の中身は読み取れません（対応形式: PDF・Word・Excel・PowerPoint・テキスト・DXF・DWG）。".into());
+    }
+    let path = PathBuf::from(&file.path);
+    let kind = file.kind;
+    let content = tauri::async_runtime::spawn_blocking(move || extract::extract(&path, kind, &options))
+        .await
+        .map_err(|e| e.to_string())??;
+    if content.text.trim().is_empty() && content.images.is_empty() && content.metadata.is_empty() {
+        let mut message = "中身から文字を読み取れませんでした。".to_owned();
+        for note in &content.notes {
+            message.push(' ');
+            message.push_str(note);
+        }
+        return Err(message);
+    }
+    Ok(content)
+}
+
+#[tauri::command]
+fn start_proposals(
+    files: Vec<FileEntry>,
+    preset: RulePreset,
+    settings: ConnectionSettings,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let cancel = {
+        let mut running = state.running.lock().unwrap();
+        if running.is_some() {
+            return Err("命名案の作成を実行中です。".into());
+        }
+        let token = CancellationToken::new();
+        *running = Some(token.clone());
+        token
+    };
+    let options = extract_options(&settings, &state);
+    tauri::async_runtime::spawn(async move {
+        run_proposals(app.clone(), files, preset, settings, options, cancel.clone()).await;
+        let state = app.state::<AppState>();
+        *state.running.lock().unwrap() = None;
+        let _ = app.emit(FINISHED_EVENT, Finished { cancelled: cancel.is_cancelled() });
+    });
+    Ok(())
+}
+
+#[tauri::command]
+fn cancel_proposals(state: State<'_, AppState>) {
+    if let Some(token) = state.running.lock().unwrap().as_ref() {
+        token.cancel();
+    }
+}
+
+fn emit(app: &AppHandle, progress: FileProgress) {
+    let _ = app.emit(PROGRESS_EVENT, progress);
+}
+
+async fn run_proposals(
+    app: AppHandle,
+    files: Vec<FileEntry>,
+    preset: RulePreset,
+    settings: ConnectionSettings,
+    options: extract::ExtractOptions,
+    cancel: CancellationToken,
+) {
+    let check = llm::check_connection(&settings).await;
+    if !check.ok {
+        for file in &files {
+            emit(&app, FileProgress::Failed { file_id: file.id.clone(), message: check.message.clone() });
+        }
+        return;
+    }
+    let workers = settings.concurrency.clamp(1, 8).min(files.len().max(1));
+    let queue = Arc::new(Mutex::new(VecDeque::from(files)));
+    let options = Arc::new(options);
+    let preset = Arc::new(preset);
+    let settings = Arc::new(settings);
+    let mut handles = Vec::new();
+    for _ in 0..workers {
+        let (app, queue, options, preset, settings, cancel) = (
+            app.clone(),
+            queue.clone(),
+            options.clone(),
+            preset.clone(),
+            settings.clone(),
+            cancel.clone(),
+        );
+        handles.push(tauri::async_runtime::spawn(async move {
+            worker(app, queue, &options, &preset, &settings, cancel).await;
+        }));
+    }
+    for handle in handles {
+        let _ = handle.await;
+    }
+}
+
+async fn worker(
+    app: AppHandle,
+    queue: Arc<Mutex<VecDeque<FileEntry>>>,
+    options: &extract::ExtractOptions,
+    preset: &RulePreset,
+    settings: &ConnectionSettings,
+    cancel: CancellationToken,
+) {
+    let mut agent: Option<llm::Agent> = None;
+    loop {
+        let Some(file) = queue.lock().unwrap().pop_front() else { break };
+        if cancel.is_cancelled() {
+            emit(&app, FileProgress::Failed { file_id: file.id.clone(), message: "中止しました。".into() });
+            continue;
+        }
+        emit(&app, FileProgress::Extracting { file_id: file.id.clone() });
+        let options = extract::ExtractOptions {
+            max_chars: options.max_chars,
+            max_images: options.max_images,
+            pdfium_dll: options.pdfium_dll.clone(),
+        };
+        let content = match extract_file(&file, options).await {
+            Ok(content) => content,
+            Err(message) => {
+                emit(&app, FileProgress::Failed { file_id: file.id.clone(), message });
+                continue;
+            }
+        };
+        emit(&app, FileProgress::Waiting { file_id: file.id.clone() });
+        if agent.is_none() {
+            match llm::Agent::start(settings).await {
+                Ok(started) => agent = Some(started),
+                Err(message) => {
+                    emit(&app, FileProgress::Failed { file_id: file.id.clone(), message });
+                    continue;
+                }
+            }
+        }
+        let input = llm::ProposalInput {
+            prompt: rules::build_prompt(preset, &file, &content),
+            images: content.images.clone(),
+        };
+        let result = agent.as_mut().expect("起動済み").propose(input, &cancel).await;
+        match result {
+            Ok(raw) => match rules::sanitize_stem(&raw.name, preset, &file.extension) {
+                Some(stem) => {
+                    let proposal = Proposal {
+                        file_id: file.id.clone(),
+                        new_name: rules::with_extension(&stem, &file.extension),
+                        stem,
+                        reason: raw.reason,
+                        confidence: raw.confidence.clamp(0.0, 1.0),
+                        model: raw.model.or_else(|| settings.model.clone()),
+                        effort: raw.effort.or_else(|| settings.effort.clone()),
+                    };
+                    emit(&app, FileProgress::Proposed { file_id: file.id.clone(), proposal, content });
+                }
+                None => emit(
+                    &app,
+                    FileProgress::Failed {
+                        file_id: file.id.clone(),
+                        message: format!("LLM の命名案「{}」にファイル名として使える文字がありません。", raw.name),
+                    },
+                ),
+            },
+            Err(message) => {
+                emit(&app, FileProgress::Failed { file_id: file.id.clone(), message });
+                // タイムアウトや中止の後は状態が不確かなので、次のファイルでは起動し直す。
+                if let Some(old) = agent.take() {
+                    old.shutdown().await;
+                }
+            }
+        }
+    }
+    if let Some(agent) = agent {
+        agent.shutdown().await;
+    }
+}
+
+#[tauri::command]
+async fn preview_prompt(
+    file: Option<FileEntry>,
+    preset: RulePreset,
+    state: State<'_, AppState>,
+) -> Result<String, String> {
+    let settings = state.store.load_settings();
+    match file {
+        Some(file) => {
+            let content = extract_file(&file, extract_options(&settings, &state)).await?;
+            Ok(rules::build_prompt(&preset, &file, &content))
+        }
+        None => {
+            let sample = FileEntry {
+                id: String::new(),
+                path: r"D:\x\sample.pdf".into(),
+                name: "sample.pdf".into(),
+                extension: "pdf".into(),
+                kind: FileKind::Pdf,
+                size: 0,
+                modified: Some(chrono::Local::now().to_rfc3339()),
+            };
+            let content = ExtractedContent {
+                text: "（ここにファイルから取り出した本文が入ります）".into(),
+                ..Default::default()
+            };
+            Ok(rules::build_prompt(&preset, &sample, &content))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// リネームと履歴
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+async fn execute_renames(
+    requests: Vec<RenameRequest>,
+    preset_name: String,
+    state: State<'_, AppState>,
+) -> Result<ExecuteResult, String> {
+    let history = state.store.history_path();
+    let (batch, outcomes) =
+        tauri::async_runtime::spawn_blocking(move || rename::execute(&requests, &preset_name))
+            .await
+            .map_err(|e| e.to_string())?;
+    if let Some(batch) = &batch {
+        rename::push_history(&history, batch.clone())?;
+    }
+    Ok(ExecuteResult { batch, outcomes })
+}
+
+#[tauri::command]
+fn list_history(state: State<'_, AppState>) -> Vec<RenameBatch> {
+    rename::load_history(&state.store.history_path())
+}
+
+#[tauri::command]
+async fn undo_batch(id: String, state: State<'_, AppState>) -> Result<Vec<RenameOutcome>, String> {
+    let path = state.store.history_path();
+    let batch = rename::load_history(&path)
+        .into_iter()
+        .find(|b| b.id == id)
+        .ok_or("履歴が見つかりません。")?;
+    if batch.undone {
+        return Err("この処理は既に元に戻しています。".into());
+    }
+    let outcomes = tauri::async_runtime::spawn_blocking(move || rename::undo(&batch))
+        .await
+        .map_err(|e| e.to_string())?;
+    if outcomes.iter().any(|o| o.error.is_none()) {
+        rename::mark_undone(&path, &id)?;
+    }
+    Ok(outcomes)
+}
+
+fn main() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .setup(|app| {
+            let dir = app.path().app_config_dir()?;
+            let pdfium_dll = std::env::current_exe()
+                .ok()
+                .and_then(|exe| exe.parent().map(|d| d.join("pdfium.dll")))
+                .filter(|p| p.is_file());
+            app.manage(AppState { store: Store::new(dir), running: Mutex::new(None), pdfium_dll });
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            get_state,
+            save_settings,
+            save_presets,
+            import_presets,
+            export_presets,
+            check_connection,
+            load_models,
+            add_paths,
+            start_proposals,
+            cancel_proposals,
+            preview_prompt,
+            execute_renames,
+            list_history,
+            undo_batch,
+        ])
+        .run(tauri::generate_context!())
+        .expect("LLMFileRename を起動できませんでした");
+}
