@@ -39,8 +39,8 @@ export const api = {
   cachedModels: (settings: ConnectionSettings) => invoke<CachedCatalog | null>("cached_models", { settings }),
   addPaths: (paths: string[], recursive: boolean) =>
     invoke<FileEntry[]>("add_paths", { paths, recursive }),
-  startProposals: (files: FileEntry[], preset: RulePreset, settings: ConnectionSettings) =>
-    invoke<void>("start_proposals", { files, preset, settings }),
+  startProposals: (files: FileEntry[], reserved: RenameRequest[], preset: RulePreset, settings: ConnectionSettings) =>
+    invoke<void>("start_proposals", { files, reserved, preset, settings }),
   cancelProposals: () => invoke<void>("cancel_proposals"),
   previewPrompt: (file: FileEntry | null, preset: RulePreset) =>
     invoke<string>("preview_prompt", { file, preset }),

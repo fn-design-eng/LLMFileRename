@@ -725,6 +725,12 @@ label.check {
   align-items: center;
   gap: 5px;
 }
+/* 既定の余白（上 3px・下 0）があると、ラジオボタン・チェックボックスが文字より下にずれる */
+label.check > input[type="radio"],
+label.check > input[type="checkbox"] {
+  flex: none;
+  margin: 0 0 0 2px;
+}
 .field-label {
   display: block;
   margin-bottom: 2px;

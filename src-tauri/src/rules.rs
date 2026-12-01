@@ -2,6 +2,7 @@
 //! Windows で使えるファイル名に整える。
 
 use crate::model::{DateFallback, ExtractedContent, FileEntry, RulePreset};
+use crate::names::FolderNames;
 
 /// 同梱のプリセット。初回起動時に保存先へ書き出す。
 pub fn builtin_presets() -> Vec<RulePreset> {
@@ -36,6 +37,16 @@ pub fn builtin_presets() -> Vec<RulePreset> {
 
 /// LLM に送る指示文。`file` と `content` は 1 ファイル分。
 pub fn build_prompt(preset: &RulePreset, file: &FileEntry, content: &ExtractedContent) -> String {
+    build_prompt_with_names(preset, file, content, None)
+}
+
+/// 同じフォルダの使用済みの名前（`names`）も伝える指示文。
+pub fn build_prompt_with_names(
+    preset: &RulePreset,
+    file: &FileEntry,
+    content: &ExtractedContent,
+    names: Option<&FolderNames>,
+) -> String {
     let mut p = String::new();
     p.push_str(
         "あなたはファイル名を付ける担当です。下の「ファイルの中身」だけを根拠に、ルールに沿った新しいファイル名を考え、\
@@ -122,6 +133,10 @@ MCP サーバー `llmfr` のツール `propose_filename` を 1 回だけ呼ん�
         ));
     }
 
+    if let Some(names) = names {
+        push_folder_names(&mut p, names);
+    }
+
     p.push_str("\n## ファイルの中身");
     if content.truncated {
         p.push_str("（先頭のみ）");
@@ -133,6 +148,31 @@ MCP サーバー `llmfr` のツール `propose_filename` を 1 回だけ呼ん�
     }
     p.push_str("</file_content>\n");
     p
+}
+
+fn push_folder_names(p: &mut String, names: &FolderNames) {
+    p.push_str("\n## 同じフォルダの名前\n");
+    if !names.folder.is_empty() {
+        p.push_str(&format!("- フォルダ名: {}\n", names.folder));
+    }
+    p.push_str("- 同じフォルダにある、ほかのファイルと同じ名前にしないでください（大文字・小文字の違いだけでは別の名前になりません）。\n");
+    p.push_str("  名前が重なりそうなときは、元のファイル名や中身の違い（日付・番号・相手先・版など）を使って区別してください。\n");
+    if names.taken.is_empty() {
+        p.push_str("- 同じ拡張子の使用済みの名前: なし\n");
+    } else {
+        p.push_str("- 同じ拡張子の使用済みの名前:\n");
+        for name in &names.taken {
+            p.push_str(&format!("  - {name}\n"));
+        }
+        if names.omitted > 0 {
+            p.push_str(&format!("  - ほか {} 件\n", names.omitted));
+        }
+    }
+    if let Some(rejected) = &names.rejected {
+        p.push_str(&format!(
+            "- 前回の命名案「{rejected}」は、同じフォルダの別のファイルと重なりました。区別できる別の名前を付けてください。\n"
+        ));
+    }
 }
 
 /// `yyyyMMdd` などの形式で例を作る（画面とプロンプト用）。
@@ -149,7 +189,7 @@ fn local_date(rfc3339: &str) -> Option<String> {
     rfc3339.get(..10).map(str::to_owned)
 }
 
-const FORBIDDEN: &[char] = &['\\', '/', ':', '*', '?', '"', '<', '>', '|'];
+pub(crate) const FORBIDDEN: &[char] = &['\\', '/', ':', '*', '?', '"', '<', '>', '|'];
 const RESERVED: &[&str] = &[
     "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
     "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
@@ -255,6 +295,23 @@ mod tests {
         assert!(prompt.contains("Title: 請求書"));
         assert!(prompt.contains("## ファイルの中身（先頭のみ）"));
         assert!(prompt.contains("<file_content>\n請求書\n株式会社サンプル 御中\n</file_content>"));
+    }
+
+    #[test]
+    fn folder_names_are_listed_before_content() {
+        let names = FolderNames {
+            folder: "契約".into(),
+            taken: vec!["20260401_A社_契約書.pdf".into()],
+            omitted: 3,
+            rejected: Some("20260401_A社_契約書".into()),
+        };
+        let prompt = build_prompt_with_names(&RulePreset::default(), &file(), &ExtractedContent::default(), Some(&names));
+        let section = prompt.find("## 同じフォルダの名前").unwrap();
+        assert!(section < prompt.find("## ファイルの中身").unwrap());
+        assert!(prompt.contains("- フォルダ名: 契約"));
+        assert!(prompt.contains("  - 20260401_A社_契約書.pdf\n  - ほか 3 件"));
+        assert!(prompt.contains("前回の命名案「20260401_A社_契約書」"));
+        assert!(!build_prompt(&RulePreset::default(), &file(), &ExtractedContent::default()).contains("## 同じフォルダの名前"));
     }
 
     #[test]

@@ -210,8 +210,13 @@ export function useFileList(opts: Options) {
       );
       setRunning(true);
       try {
+        // 今回は作り直さない行の命名案は、同じフォルダで重ならないよう使用済みとして渡す
+        const reserved = rowsRef.current
+          .filter((r) => !tids.has(r.file.id) && isNameEditableStatus(r.status) && r.newName.trim() !== "")
+          .map((r) => ({ fileId: r.file.id, path: r.file.path, newName: r.newName }));
         await api.startProposals(
           targets.map((r) => r.file),
+          reserved,
           p,
           s,
         );
