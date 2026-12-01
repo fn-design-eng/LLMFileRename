@@ -1,0 +1,293 @@
+//! 画面（TypeScript）とやり取りする共通の型。
+//! フィールド名は camelCase で JSON 化する。`src/types.ts` と対応させること。
+
+use serde::{Deserialize, Serialize};
+
+// ---------------------------------------------------------------------------
+// 接続設定
+// ---------------------------------------------------------------------------
+
+/// LLM の接続先。サブスク接続では API キーを使わない。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Provider {
+    /// Claude Code にサインインしたサブスク（claude.ai）アカウント。
+    #[default]
+    ClaudeSubscription,
+    /// Claude Code の Amazon Bedrock 接続（AWS SSO プロファイル）。
+    ClaudeBedrock,
+    /// Codex CLI にサインインした ChatGPT アカウント。
+    ChatGptSubscription,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct BedrockSettings {
+    /// AWS CLI の SSO プロファイル名。
+    pub profile: String,
+    pub region: String,
+    /// 利用を許可されたモデル ID（推論プロファイル ID・ARN も可）。
+    pub model_ids: Vec<String>,
+    /// Claude Code の補助処理（タイトル生成など）に使うモデル ID。
+    pub small_fast_model_id: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ConnectionSettings {
+    pub provider: Provider,
+    /// アダプターの一覧にあるモデルの値。None はアダプターの既定。
+    pub model: Option<String>,
+    /// 推論強度（low / medium / high / xhigh / max など）。None はモデル既定。
+    pub effort: Option<String>,
+    pub bedrock: BedrockSettings,
+    /// 1 ファイルあたりの制限時間（秒）。
+    pub timeout_secs: u64,
+    /// LLM に送る本文の最大文字数。
+    pub max_chars: usize,
+    /// 文字のない PDF ページなどで送る画像の最大枚数。
+    pub max_images: usize,
+    /// 同時に処理するファイル数。
+    pub concurrency: usize,
+}
+
+impl Default for ConnectionSettings {
+    fn default() -> Self {
+        Self {
+            provider: Provider::default(),
+            model: None,
+            effort: None,
+            bedrock: BedrockSettings::default(),
+            timeout_secs: 120,
+            max_chars: 6000,
+            max_images: 2,
+            concurrency: 2,
+        }
+    }
+}
+
+/// アダプターから取得したモデルと推論強度の選択肢。
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelCatalog {
+    pub models: Vec<ModelChoice>,
+    pub default_model: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelChoice {
+    /// アダプターに渡す値。
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    /// このモデルで選べる推論強度（空ならモデル既定のみ）。
+    pub efforts: Vec<String>,
+}
+
+/// ログイン状態の確認結果。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectionCheck {
+    pub ok: bool,
+    /// 画面に出す説明（日本語）。
+    pub message: String,
+}
+
+// ---------------------------------------------------------------------------
+// ルール・プリセット
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct RulePreset {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    /// 命名の書式。例 `{日付}_{取引先}_{件名}`。波括弧の項目は LLM に埋めさせる。
+    pub template: String,
+    /// `{日付}` の形式。例 `yyyyMMdd`。
+    pub date_format: String,
+    /// 日付が中身から読み取れないときの扱い。
+    pub date_fallback: DateFallback,
+    /// 項目を区切る文字（書式と一緒に LLM に伝える）。
+    pub separator: String,
+    /// 拡張子を除いたファイル名の最大文字数。
+    pub max_length: usize,
+    /// 空白を区切り文字に置き換えるか。
+    pub replace_spaces: bool,
+    /// LLM への追加の指示（自由記述）。
+    pub instructions: String,
+    pub examples: Vec<NamingExample>,
+}
+
+impl Default for RulePreset {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            description: String::new(),
+            template: "{日付}_{件名}".into(),
+            date_format: "yyyyMMdd".into(),
+            date_fallback: DateFallback::Modified,
+            separator: "_".into(),
+            max_length: 80,
+            replace_spaces: true,
+            instructions: String::new(),
+            examples: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DateFallback {
+    /// ファイルの更新日時を使う。
+    #[default]
+    Modified,
+    /// 日付の項目を省く。
+    Omit,
+    /// `日付不明` と書く。
+    Unknown,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct NamingExample {
+    /// どんな中身のファイルか（短い説明）。
+    pub content: String,
+    /// そのときのファイル名（拡張子なし）。
+    pub filename: String,
+}
+
+// ---------------------------------------------------------------------------
+// ファイルと中身
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum FileKind {
+    Pdf,
+    Word,
+    Excel,
+    PowerPoint,
+    Text,
+    Dxf,
+    Dwg,
+    Unsupported,
+}
+
+/// 一覧に追加したファイル。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileEntry {
+    pub id: String,
+    /// 絶対パス。
+    pub path: String,
+    pub name: String,
+    /// 先頭のドットなし・小文字。拡張子がなければ空。
+    pub extension: String,
+    pub kind: FileKind,
+    pub size: u64,
+    /// 更新日時（ローカル時刻、RFC 3339）。
+    pub modified: Option<String>,
+}
+
+/// アプリが取り出したファイルの中身。LLM にはこれだけを渡す。
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtractedContent {
+    /// 取り出した本文（`max_chars` で切り詰め済み）。
+    pub text: String,
+    /// 切り詰めたか。
+    pub truncated: bool,
+    /// 文書のプロパティ・表題欄の属性値など（キーと値）。
+    pub metadata: Vec<MetaField>,
+    /// 文字が取れないページなどの画像（PNG）。画面には返さない。
+    #[serde(skip)]
+    pub images: Vec<Vec<u8>>,
+    /// 画像の枚数（画面表示用）。
+    pub image_count: usize,
+    /// 読み取り時の注意（例: 「3ページ目は文字がないため画像で送ります」）。
+    pub notes: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MetaField {
+    pub key: String,
+    pub value: String,
+}
+
+// ---------------------------------------------------------------------------
+// 命名案と実行結果
+// ---------------------------------------------------------------------------
+
+/// LLM が MCP で登録した命名案。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Proposal {
+    pub file_id: String,
+    /// 拡張子を除いた新しい名前（アプリで禁止文字を除去済み）。
+    pub stem: String,
+    /// 拡張子を含む新しいファイル名。
+    pub new_name: String,
+    /// 命名の根拠（LLM の説明）。
+    pub reason: String,
+    /// 0.0〜1.0 の確からしさ（LLM の自己申告）。
+    pub confidence: f32,
+    /// ACP が報告した実際のモデル。
+    pub model: Option<String>,
+    pub effort: Option<String>,
+}
+
+/// 処理の進み具合（イベント `rename://progress` で画面に送る）。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", tag = "status")]
+#[allow(clippy::large_enum_variant)] // イベントとしてすぐ JSON にするだけなので Box にしない
+pub enum FileProgress {
+    Extracting { file_id: String },
+    Waiting { file_id: String },
+    Proposed { file_id: String, proposal: Proposal, content: ExtractedContent },
+    Failed { file_id: String, message: String },
+}
+
+/// 実行する 1 件のリネーム（画面で編集・承認したもの）。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RenameRequest {
+    pub file_id: String,
+    pub path: String,
+    /// 拡張子を含む新しいファイル名（フォルダは変えない）。
+    pub new_name: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RenameOutcome {
+    pub file_id: String,
+    pub from: String,
+    /// 実際の新しいパス（重複回避の連番を含む）。失敗時は None。
+    pub to: Option<String>,
+    pub error: Option<String>,
+}
+
+/// 元に戻すための履歴（1 回の実行分）。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RenameBatch {
+    pub id: String,
+    /// 実行日時（RFC 3339）。
+    pub executed_at: String,
+    pub preset_name: String,
+    pub entries: Vec<RenamedPair>,
+    /// 元に戻したか。
+    pub undone: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RenamedPair {
+    pub from: String,
+    pub to: String,
+}

@@ -1,0 +1,6 @@
+{
+  "identifier": "main-window",
+  "description": "メイン画面で進捗イベントの受信とファイル選択ダイアログを使う",
+  "windows": ["main"],
+  "permissions": ["core:default", "dialog:default"]
+}

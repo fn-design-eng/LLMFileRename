@@ -1,0 +1,208 @@
+//! LLM 接続（担当 B）: ACP クライアントと MCP サーバー。
+//!
+//! 経路: 本アプリ → ACP（stdio JSON-RPC）→ アダプター（Claude / Codex）→ LLM
+//!       → MCP（ループバック HTTP、Bearer トークン）→ 本アプリ。
+#![allow(dead_code)]
+
+mod acp;
+mod login;
+mod mcp;
+mod models;
+
+use std::time::Duration;
+
+use tokio::time::timeout;
+use tokio_util::sync::CancellationToken;
+
+use crate::model::{ConnectionCheck, ConnectionSettings, ModelCatalog, Provider};
+
+pub use acp::Launch;
+use acp::{Adapter, Applied, Connection, CANCELLED};
+use mcp::ProposalEndpoint;
+
+#[derive(Clone, Debug)]
+pub struct ProposalInput {
+    pub prompt: String,
+    pub images: Vec<Vec<u8>>,
+}
+
+#[derive(Clone, Debug)]
+pub struct RawProposal {
+    pub name: String,
+    pub reason: String,
+    pub confidence: f32,
+    /// アダプターが報告した実際のモデル（取れなければ選択値）。
+    pub model: Option<String>,
+    pub effort: Option<String>,
+}
+
+/// ログイン状態を確認する（サブスクで使えるか）。
+pub async fn check_connection(settings: &ConnectionSettings) -> ConnectionCheck {
+    login::check(settings).await
+}
+
+/// アダプターから、モデルと推論強度の選択肢を取得する。
+pub async fn load_models(settings: &ConnectionSettings) -> Result<ModelCatalog, String> {
+    load_models_with(settings, &Launch::default()).await
+}
+
+pub(crate) async fn load_models_with(settings: &ConnectionSettings, launch: &Launch) -> Result<ModelCatalog, String> {
+    if settings.provider == Provider::ClaudeBedrock {
+        // Bedrock は設定のモデル ID 一覧を使う（アダプターは起動しない）。
+        login::validate_bedrock(settings)?;
+        return Ok(models::bedrock_catalog(settings));
+    }
+    ensure_login(settings, launch).await?;
+    let work = async {
+        let mut connection = Connection::spawn(settings, launch).await?;
+        let created = connection.new_session(settings, None).await;
+        let catalog = created.map(|result| match connection.adapter() {
+            Adapter::Claude => models::claude_catalog(&result),
+            Adapter::Codex => models::codex_catalog(&result),
+        });
+        connection.shutdown().await;
+        catalog
+    };
+    let catalog = timeout(Duration::from_secs(90), work)
+        .await
+        .map_err(|_| "モデル一覧の取得がタイムアウトしました。".to_owned())??;
+    if catalog.models.is_empty() {
+        return Err("アダプターからモデル一覧を取得できませんでした。".into());
+    }
+    Ok(catalog)
+}
+
+/// 起動前の関門: サブスク（または設定済みの Bedrock）でなければ起動しない。
+async fn ensure_login(settings: &ConnectionSettings, launch: &Launch) -> Result<(), String> {
+    if !launch.check_login {
+        return Ok(());
+    }
+    let check = login::check(settings).await;
+    if check.ok {
+        Ok(())
+    } else {
+        Err(check.message)
+    }
+}
+
+/// 1 度に 1 ファイルを処理する LLM セッション。並列にするときは Agent を複数起動する。
+pub struct Agent {
+    settings: ConnectionSettings,
+    launch: Launch,
+    connection: Option<Connection>,
+}
+
+impl Agent {
+    /// ログイン状態を確認し（サブスクでなければ起動しない）、アダプターを起動して初期化する。
+    pub async fn start(settings: &ConnectionSettings) -> Result<Agent, String> {
+        Self::start_with(settings, Launch::default()).await
+    }
+
+    pub(crate) async fn start_with(settings: &ConnectionSettings, launch: Launch) -> Result<Agent, String> {
+        if settings.provider == Provider::ClaudeBedrock {
+            login::validate_bedrock(settings)?;
+        }
+        ensure_login(settings, &launch).await?;
+        let connection = Connection::spawn(settings, &launch).await?;
+        Ok(Agent { settings: settings.clone(), launch, connection: Some(connection) })
+    }
+
+    /// 1 ファイル分。新しいセッションを開き、専用の MCP サーバーを渡して、
+    /// `propose_filename` が呼ばれるのを待つ。
+    pub async fn propose(&mut self, input: ProposalInput, cancel: &CancellationToken) -> Result<RawProposal, String> {
+        let limit = Duration::from_secs(self.settings.timeout_secs.max(1));
+        let endpoint = ProposalEndpoint::start().await?;
+        let outcome = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Outcome::Cancelled,
+            result = timeout(limit, self.run(&endpoint, &input)) => match result {
+                Ok(result) => Outcome::Done(result),
+                Err(_) => Outcome::TimedOut,
+            },
+        };
+        match outcome {
+            Outcome::Done(Ok(proposal)) => Ok(proposal),
+            Outcome::Done(Err(error)) => {
+                // 接続が死んでいたら捨てる（次の propose で起動し直す）。
+                if let Some(connection) = self.connection.as_mut() {
+                    if !connection.is_alive() {
+                        self.connection = None;
+                    }
+                }
+                Err(error)
+            }
+            Outcome::Cancelled => {
+                self.discard().await;
+                Err(CANCELLED.into())
+            }
+            Outcome::TimedOut => {
+                self.discard().await;
+                Err(format!("制限時間（{}秒）内に命名案が得られませんでした。", limit.as_secs()))
+            }
+        }
+    }
+
+    async fn discard(&mut self) {
+        if let Some(connection) = self.connection.take() {
+            connection.shutdown().await;
+        }
+    }
+
+    async fn run(&mut self, endpoint: &ProposalEndpoint, input: &ProposalInput) -> Result<RawProposal, String> {
+        if self.connection.is_none() {
+            self.connection = Some(Connection::spawn(&self.settings, &self.launch).await?);
+        }
+        let settings = self.settings.clone();
+        let connection = self.connection.as_mut().expect("connection");
+        let created = connection.new_session(&settings, Some(endpoint)).await?;
+        let applied = connection.apply_selection(&settings, &created).await?;
+        let stop = connection.prompt(&input.prompt, &input.images).await;
+        let session_models = std::mem::take(&mut connection.observed.models);
+        let rejected = std::mem::take(&mut connection.observed.rejected);
+        let said = connection.observed.last_text.trim().to_owned();
+        if let Some(proposed) = endpoint.result() {
+            return Ok(finish(proposed, &applied, &session_models));
+        }
+        let stop = stop?;
+        match stop.as_str() {
+            "cancelled" => Err(CANCELLED.into()),
+            "end_turn" | "" => Err(not_registered(&rejected, &said)),
+            reason => Err(format!("LLM の応答が完了しませんでした（{reason}）。{}", not_registered(&rejected, &said))),
+        }
+    }
+
+    pub async fn shutdown(mut self) {
+        self.discard().await;
+    }
+}
+
+enum Outcome {
+    Done(Result<RawProposal, String>),
+    Cancelled,
+    TimedOut,
+}
+
+fn finish(proposed: mcp::Proposed, applied: &Applied, observed_models: &[String]) -> RawProposal {
+    RawProposal {
+        name: proposed.name,
+        reason: proposed.reason,
+        confidence: proposed.confidence,
+        model: observed_models.first().cloned().or_else(|| applied.model.clone()),
+        effort: applied.effort.clone(),
+    }
+}
+
+fn not_registered(rejected: &[String], said: &str) -> String {
+    let mut message = String::from("命名案が登録されませんでした。");
+    if !rejected.is_empty() {
+        message.push_str(&format!(" 許可していない操作の要求を拒否しました（{}）。", rejected.join("、")));
+    }
+    let said: String = said.chars().take(120).collect();
+    if !said.is_empty() {
+        message.push_str(&format!(" LLM の返答: {said}"));
+    }
+    message
+}
+
+#[cfg(test)]
+mod tests;

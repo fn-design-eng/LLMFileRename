@@ -1,0 +1,145 @@
+// src-tauri/src/model.rs と対応する型（camelCase JSON）
+
+export type Provider = "claudeSubscription" | "claudeBedrock" | "chatGptSubscription";
+
+export interface BedrockSettings {
+  profile: string;
+  region: string;
+  modelIds: string[];
+  smallFastModelId: string;
+}
+
+export interface ConnectionSettings {
+  provider: Provider;
+  model: string | null;
+  effort: string | null;
+  bedrock: BedrockSettings;
+  timeoutSecs: number;
+  maxChars: number;
+  maxImages: number;
+  concurrency: number;
+}
+
+export interface ModelChoice {
+  id: string;
+  name: string;
+  description: string;
+  efforts: string[];
+}
+
+export interface ModelCatalog {
+  models: ModelChoice[];
+  defaultModel: string | null;
+}
+
+export interface ConnectionCheck {
+  ok: boolean;
+  message: string;
+}
+
+export type DateFallback = "modified" | "omit" | "unknown";
+
+export interface NamingExample {
+  content: string;
+  filename: string;
+}
+
+export interface RulePreset {
+  id: string;
+  name: string;
+  description: string;
+  template: string;
+  dateFormat: string;
+  dateFallback: DateFallback;
+  separator: string;
+  maxLength: number;
+  replaceSpaces: boolean;
+  instructions: string;
+  examples: NamingExample[];
+}
+
+export type FileKind =
+  | "pdf"
+  | "word"
+  | "excel"
+  | "powerPoint"
+  | "text"
+  | "dxf"
+  | "dwg"
+  | "unsupported";
+
+export interface FileEntry {
+  id: string;
+  path: string;
+  name: string;
+  extension: string;
+  kind: FileKind;
+  size: number;
+  modified: string | null;
+}
+
+export interface MetaField {
+  key: string;
+  value: string;
+}
+
+export interface ExtractedContent {
+  text: string;
+  truncated: boolean;
+  metadata: MetaField[];
+  imageCount: number;
+  notes: string[];
+}
+
+export interface Proposal {
+  fileId: string;
+  stem: string;
+  newName: string;
+  reason: string;
+  confidence: number;
+  model: string | null;
+  effort: string | null;
+}
+
+export type FileProgress =
+  | { status: "extracting"; fileId: string }
+  | { status: "waiting"; fileId: string }
+  | { status: "proposed"; fileId: string; proposal: Proposal; content: ExtractedContent }
+  | { status: "failed"; fileId: string; message: string };
+
+export interface RenameRequest {
+  fileId: string;
+  path: string;
+  newName: string;
+}
+
+export interface RenameOutcome {
+  fileId: string;
+  from: string;
+  to: string | null;
+  error: string | null;
+}
+
+export interface RenamedPair {
+  from: string;
+  to: string;
+}
+
+export interface RenameBatch {
+  id: string;
+  executedAt: string;
+  presetName: string;
+  entries: RenamedPair[];
+  undone: boolean;
+}
+
+export interface AppState {
+  settings: ConnectionSettings;
+  presets: RulePreset[];
+  selectedPresetId: string;
+  version: string;
+}
+
+export interface FinishedEvent {
+  cancelled: boolean;
+}
