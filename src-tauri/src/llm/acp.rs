@@ -22,6 +22,7 @@ use tokio::{
 use uuid::Uuid;
 
 use super::{
+    codexhome,
     login::{hide_console, AWS_REMOVED_ENV, CLAUDE_REMOVED_ENV, CODEX_REMOVED_ENV},
     mcp::{ProposalEndpoint, QUALIFIED_TOOL, SERVER_NAME, TOOL_NAME},
     models::{find_option, option_value, option_values, split_model_id},
@@ -81,11 +82,13 @@ pub struct Launch {
     pub entry: Option<PathBuf>,
     /// 起動前にログイン状態（サブスクか）を確認するか。
     pub check_login: bool,
+    /// テスト用: 専用 CODEX_HOME をこの場所にし、実際の Codex とのログイン同期は行わない。
+    pub codex_home: Option<PathBuf>,
 }
 
 impl Default for Launch {
     fn default() -> Self {
-        Self { entry: None, check_login: true }
+        Self { entry: None, check_login: true, codex_home: None }
     }
 }
 
@@ -141,7 +144,7 @@ fn make_root() -> Result<PathBuf, String> {
 }
 
 /// プロセスを落としてからフォルダーを消す（Windows では使用中だと消せないので少し待つ）。
-fn kill_and_cleanup(pid: Option<u32>, root: PathBuf) {
+fn kill_and_cleanup(pid: Option<u32>, root: PathBuf, release_codex: bool) {
     std::thread::spawn(move || {
         #[cfg(windows)]
         if let Some(pid) = pid {
@@ -155,6 +158,10 @@ fn kill_and_cleanup(pid: Option<u32>, root: PathBuf) {
         }
         #[cfg(not(windows))]
         let _ = pid;
+        if release_codex {
+            // プロセスが止まってから、更新されたログイン情報を通常の Codex へ戻す。
+            codexhome::release();
+        }
         for _ in 0..10 {
             if std::fs::remove_dir_all(&root).is_ok() || !root.exists() {
                 return;
@@ -162,69 +169,6 @@ fn kill_and_cleanup(pid: Option<u32>, root: PathBuf) {
             std::thread::sleep(Duration::from_millis(200));
         }
     });
-}
-
-/// Codex の app-server に渡す設定の上書き（`-c key=value`）。
-/// 1 ファイルの命名だけに使うので、ユーザー個人の MCP サーバー・プラグイン・メモリ・フック・AGENTS.md は無効にする。
-fn codex_overrides(user_servers: &[String]) -> Vec<String> {
-    let mut overrides: Vec<String> = [
-        "features.apps=false",
-        "features.plugins=false",
-        "features.memories=false",
-        "features.hooks=false",
-        "features.browser_use=false",
-        "features.computer_use=false",
-        "features.skill_search=false",
-        "project_doc_max_bytes=0",
-    ]
-    .iter()
-    .map(|item| (*item).to_owned())
-    .collect();
-    overrides.extend(user_servers.iter().map(|name| format!("mcp_servers.{name}.enabled=false")));
-    overrides
-}
-
-/// `config.toml` に書かれた MCP サーバー名（`[mcp_servers.名前]`）を拾う。
-fn user_mcp_servers(config_toml: &str) -> Vec<String> {
-    let mut names: Vec<String> = Vec::new();
-    for line in config_toml.lines() {
-        let Some(rest) = line.trim().strip_prefix("[mcp_servers.") else { continue };
-        let name: String = rest
-            .chars()
-            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
-            .collect();
-        if !name.is_empty() && name != "llmfr" && !names.contains(&name) {
-            names.push(name);
-        }
-    }
-    names
-}
-
-fn codex_home() -> Option<PathBuf> {
-    std::env::var_os("CODEX_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("USERPROFILE").map(|home| PathBuf::from(home).join(".codex")))
-}
-
-/// 設定を上書きして `codex` を起動する `.cmd` ラッパーを作業フォルダーに作る。
-fn write_codex_wrapper(root: &std::path::Path) -> Result<PathBuf, String> {
-    // 名前の分かる（config.toml に書かれた）サーバーだけ無効にできる。
-    let servers = codex_home()
-        .and_then(|home| std::fs::read_to_string(home.join("config.toml")).ok())
-        .map(|text| user_mcp_servers(&text))
-        .unwrap_or_default();
-    let target = std::env::var("CODEX_PATH").unwrap_or_else(|_| "codex".to_owned());
-    let mut body = format!("@echo off\r\n\"{target}\" %*");
-    for item in codex_overrides(&servers) {
-        body.push_str(&format!(" -c \"{item}\""));
-    }
-    body.push_str("\r\n");
-    let path = root.join("codex-isolated.cmd");
-    if std::env::var_os("LLMFR_ACP_TRACE").is_some() {
-        eprintln!("[codex wrapper] {}", body.replace("\r\n", " | "));
-    }
-    std::fs::write(&path, body).map_err(|error| format!("Codex 起動用ファイルを作成できません ({error})"))?;
-    Ok(path)
 }
 
 /// セッション中に観測したこと。
@@ -270,6 +214,8 @@ pub(crate) struct Connection {
     pub observed: Observed,
     trace: bool,
     cleaned: bool,
+    /// 専用 CODEX_HOME の使用中カウントを持っているか（終了時に解放する）。
+    lease: bool,
 }
 
 impl Connection {
@@ -283,15 +229,25 @@ impl Connection {
         hide_console(&mut command);
         command.arg(&entry);
         apply_env(&mut command, settings, adapter);
+        // Codex は専用の CODEX_HOME で動かす（ユーザーの MCP・プラグイン・AGENTS.md を読み込ませない）。
+        let mut lease = false;
         if adapter == Adapter::Codex {
-            // ユーザーの Codex 設定（他の MCP サーバー・プラグイン・AGENTS.md）を持ち込まないよう、
-            // app-server の起動引数に上書きを足すラッパーを CODEX_PATH に指定する。
-            match write_codex_wrapper(&root) {
-                Ok(wrapper) => {
-                    command.env("CODEX_PATH", wrapper);
+            let home = match &launch.codex_home {
+                Some(home) => codexhome::prepare_test_home(home),
+                None => codexhome::acquire(),
+            };
+            lease = home.is_ok() && launch.codex_home.is_none();
+            match home {
+                Ok(home) => {
+                    command.env("CODEX_HOME", home);
+                    // アダプター同梱の codex は MCP ツールの実行に必要な code-mode ホストを欠くことがあるため、
+                    // PATH 上の（導入済みの）codex を使う。
+                    if std::env::var_os("CODEX_PATH").is_none() {
+                        command.env("CODEX_PATH", "codex");
+                    }
                 }
                 Err(error) => {
-                    kill_and_cleanup(None, root);
+                    kill_and_cleanup(None, root, false);
                     return Err(error);
                 }
             }
@@ -306,7 +262,7 @@ impl Connection {
         {
             Ok(child) => child,
             Err(error) => {
-                kill_and_cleanup(None, root);
+                kill_and_cleanup(None, root, lease);
                 return Err(format!("{} のアダプターを起動できません ({error})。Node.js が PATH にあるか確認してください。", adapter.label()));
             }
         };
@@ -324,6 +280,7 @@ impl Connection {
             observed: Observed::default(),
             trace,
             cleaned: false,
+            lease,
         };
         let initialized = timeout(
             START_TIMEOUT,
@@ -574,6 +531,11 @@ impl Connection {
             applied.model = bedrock_model(settings);
         } else {
             let selected = settings.model.as_deref().filter(|m| !m.is_empty());
+            if let Some(model) = selected {
+                if !option_values(created, "model").iter().any(|value| value == model) {
+                    return Err(model_gone(model));
+                }
+            }
             match selected {
                 Some(model) if option_value(created, "model") != Some(model) => {
                     let response = self.set_config("model", model).await.map_err(|error| {
@@ -599,9 +561,12 @@ impl Connection {
                     .filter(|value| value != "default")
                     .collect();
                 return Err(if choices.is_empty() {
-                    format!("このモデルでは推論強度「{effort}」を設定できません。")
+                    format!("選択中の推論強度「{effort}」は、このモデルでは設定できません。接続設定で推論強度を選び直してください。")
                 } else {
-                    format!("このモデルでは推論強度「{effort}」を選べません（選べる強度: {}）。", choices.join("、"))
+                    format!(
+                        "選択中の推論強度「{effort}」は、このモデルでは選べなくなっています（選べる強度: {}）。接続設定で推論強度を選び直してください。",
+                        choices.join("、")
+                    )
                 });
             }
             applied.effort = Some(effort.to_owned());
@@ -622,6 +587,35 @@ impl Connection {
         let (current_base, current_effort) = split_model_id(current_id);
         let model = settings.model.as_deref().filter(|m| !m.is_empty());
         let effort = settings.effort.as_deref().filter(|e| !e.is_empty());
+        // 保存済みの一覧で選んだモデル・強度が、アダプター側に残っているか確認する。
+        if let Some(model) = model {
+            let in_models = created["models"]["availableModels"]
+                .as_array()
+                .is_some_and(|list| list.iter().any(|m| m["modelId"].as_str().is_some_and(|id| split_model_id(id).0 == model)));
+            if !in_models && !option_values(created, "model").iter().any(|value| value == model) {
+                return Err(model_gone(model));
+            }
+        }
+        if let Some(effort) = effort {
+            let base = model.unwrap_or(current_base);
+            let efforts: Vec<&str> = created["models"]["availableModels"]
+                .as_array()
+                .map(|list| {
+                    list.iter()
+                        .filter_map(|m| m["modelId"].as_str())
+                        .map(split_model_id)
+                        .filter(|(b, _)| *b == base)
+                        .filter_map(|(_, e)| e)
+                        .collect()
+                })
+                .unwrap_or_default();
+            if !efforts.is_empty() && !efforts.contains(&effort) {
+                return Err(format!(
+                    "選択中の推論強度「{effort}」は、モデル「{base}」では選べなくなっています（選べる強度: {}）。接続設定で推論強度を選び直してください。",
+                    efforts.join("、")
+                ));
+            }
+        }
         let session = self.session.clone().ok_or("セッションがありません。")?;
         let mut applied = Applied {
             model: Some(model.unwrap_or(current_base)).filter(|m| !m.is_empty()).map(str::to_owned),
@@ -682,22 +676,30 @@ impl Connection {
     pub async fn shutdown(mut self) {
         self.cancel_turn().await;
         self.input.take();
+        self.cleaned = true;
         if timeout(Duration::from_millis(800), self.child.wait()).await.is_err() {
-            kill_and_cleanup(self.pid, self.root.clone());
+            kill_and_cleanup(self.pid, self.root.clone(), self.lease);
             let _ = self.child.kill().await;
         } else {
-            kill_and_cleanup(None, self.root.clone());
+            if self.lease {
+                codexhome::release();
+            }
+            kill_and_cleanup(None, self.root.clone(), false);
         }
-        self.cleaned = true;
     }
 }
 
 impl Drop for Connection {
     fn drop(&mut self) {
         if !self.cleaned {
-            kill_and_cleanup(self.pid, self.root.clone());
+            kill_and_cleanup(self.pid, self.root.clone(), self.lease);
         }
     }
+}
+
+/// 保存済みの一覧にあったモデルが、アダプター側で無くなっているときのエラー（main 側はこの書き出しで判別する）。
+fn model_gone(model: &str) -> String {
+    format!("選択中のモデル「{model}」はこの接続先で使えなくなっています。接続設定で「モデル一覧を取得」してから選び直してください。")
 }
 
 /// 権限要求のツール名が、自分の MCP ツールか。
@@ -771,21 +773,6 @@ fn apply_env(command: &mut Command, settings: &ConnectionSettings, adapter: Adap
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn collects_user_mcp_server_names_for_disabling() {
-        let toml = "model = \"x\"
-[mcp_servers.playwright]
-command = \"npx\"
-[mcp_servers.node_repl.env]
-A = \"1\"
-[mcp_servers.claude-code]
-";
-        assert_eq!(user_mcp_servers(toml), vec!["playwright", "node_repl", "claude-code"]);
-        let overrides = codex_overrides(&["playwright".into()]);
-        assert!(overrides.contains(&"mcp_servers.playwright.enabled=false".to_owned()));
-        assert!(overrides.contains(&"project_doc_max_bytes=0".to_owned()));
-    }
 
     #[test]
     fn only_own_tool_is_allowed() {

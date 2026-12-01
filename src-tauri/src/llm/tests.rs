@@ -13,6 +13,7 @@ fn mock() -> Launch {
     Launch {
         entry: Some(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/mock-acp.mjs")),
         check_login: false,
+        codex_home: Some(std::env::temp_dir().join(format!("llmfrtest-codex-{}", uuid::Uuid::new_v4()))),
     }
 }
 
@@ -78,12 +79,30 @@ async fn unsupported_effort_is_reported() {
     let cancel = CancellationToken::new();
     let mut agent = Agent::start_with(&claude(Some("nofx"), Some("low")), mock()).await.unwrap();
     let error = agent.propose(input("ok", 0), &cancel).await.unwrap_err();
-    assert!(error.contains("推論強度「low」"), "{error}");
+    assert!(error.starts_with("選択中の推論強度「low」"), "{error}");
     agent.shutdown().await;
 
     let mut agent = Agent::start_with(&claude(Some("haiku"), Some("high")), mock()).await.unwrap();
     let error = agent.propose(input("ok", 0), &cancel).await.unwrap_err();
-    assert!(error.contains("選べません") && error.contains("low"), "{error}");
+    assert!(error.starts_with("選択中の推論強度「high」") && error.contains("low"), "{error}");
+    agent.shutdown().await;
+}
+
+#[tokio::test]
+async fn missing_model_or_effort_fails_before_prompting() {
+    poison_env();
+    let cancel = CancellationToken::new();
+    let prefix = "選択中のモデル「gone」はこの接続先で使えなくなっています。接続設定で「モデル一覧を取得」してから選び直してください。";
+    for settings in [claude(Some("gone"), None), codex(Some("gone"), Some("low"))] {
+        let mut agent = Agent::start_with(&settings, mock()).await.unwrap();
+        let error = agent.propose(input("ok", 0), &cancel).await.unwrap_err();
+        assert!(error.starts_with(prefix), "{error}");
+        agent.shutdown().await;
+    }
+    // Codex: モデルはあるが推論強度が無い。
+    let mut agent = Agent::start_with(&codex(Some("gpt-m2"), Some("ultra")), mock()).await.unwrap();
+    let error = agent.propose(input("ok", 0), &cancel).await.unwrap_err();
+    assert!(error.starts_with("選択中の推論強度「ultra」") && error.contains("low"), "{error}");
     agent.shutdown().await;
 }
 
@@ -204,7 +223,7 @@ async fn model_catalogs_come_from_session_new() {
 // 実機テスト（#[ignore]）: サブスクのログイン済み環境でのみ実行する。
 // ---------------------------------------------------------------------------
 
-const LIVE_PROMPT: &str = "あなたはファイル名を考える担当です。渡された内容だけを根拠に、propose_filename を 1 回だけ呼んで命名案を登録してください。\
+const LIVE_PROMPT: &str = "あなたはファイル名を考える担当です。渡された内容だけを根拠に、MCP サーバー llmfr のツール propose_filename（見つからなければツール検索で探す）を 1 回だけ呼んで命名案を登録してください。\
 ファイル操作や他のツールは使わないでください。書式は {日付}_{件名}（日付は yyyyMMdd、区切りは _）です。\n\n\
 --- ファイルの内容 ---\n見積書\n2024年4月1日\n株式会社サンプル 御中\n件名: 事務所移転工事\n合計金額 1,250,000円";
 

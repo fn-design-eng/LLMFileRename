@@ -7,7 +7,7 @@ use std::{
 
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
-use crate::model::{ConnectionSettings, RulePreset};
+use crate::model::{ConnectionSettings, ModelCatalog, Provider, RulePreset};
 
 pub struct Store {
     dir: PathBuf,
@@ -66,6 +66,49 @@ impl Store {
 
     pub fn save_presets(&self, file: &PresetFile) -> Result<(), String> {
         write_json(&self.path("presets.json"), file)
+    }
+}
+
+/// 取得済みのモデル一覧（接続先ごと）。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CachedCatalog {
+    pub provider: Provider,
+    /// Bedrock はプロファイル・リージョンごとに一覧が違うので区別する（サブスクは空）。
+    #[serde(default)]
+    pub scope: String,
+    pub catalog: ModelCatalog,
+    /// 取得日時（RFC 3339）。
+    pub fetched_at: String,
+}
+
+pub fn catalog_scope(settings: &ConnectionSettings) -> String {
+    match settings.provider {
+        Provider::ClaudeBedrock => format!("{}|{}", settings.bedrock.profile, settings.bedrock.region),
+        _ => String::new(),
+    }
+}
+
+impl Store {
+    pub fn cached_catalog(&self, settings: &ConnectionSettings) -> Option<CachedCatalog> {
+        let scope = catalog_scope(settings);
+        read_json::<Vec<CachedCatalog>>(&self.path("models.json"))?
+            .into_iter()
+            .find(|c| c.provider == settings.provider && c.scope == scope)
+    }
+
+    pub fn save_catalog(&self, settings: &ConnectionSettings, catalog: &ModelCatalog) -> Result<CachedCatalog, String> {
+        let entry = CachedCatalog {
+            provider: settings.provider,
+            scope: catalog_scope(settings),
+            catalog: catalog.clone(),
+            fetched_at: chrono::Local::now().to_rfc3339(),
+        };
+        let mut all: Vec<CachedCatalog> = read_json(&self.path("models.json")).unwrap_or_default();
+        all.retain(|c| !(c.provider == entry.provider && c.scope == entry.scope));
+        all.push(entry.clone());
+        write_json(&self.path("models.json"), &all)?;
+        Ok(entry)
     }
 }
 
@@ -138,6 +181,20 @@ mod tests {
         settings.max_chars = 1234;
         store.save_settings(&settings).unwrap();
         assert_eq!(store.load_settings().max_chars, 1234);
+    }
+
+    #[test]
+    fn catalogs_are_cached_per_provider() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().to_path_buf());
+        let claude = ConnectionSettings::default();
+        assert!(store.cached_catalog(&claude).is_none());
+        let catalog = ModelCatalog { models: vec![], default_model: Some("sonnet".into()) };
+        store.save_catalog(&claude, &catalog).unwrap();
+        let codex = ConnectionSettings { provider: Provider::ChatGptSubscription, ..ConnectionSettings::default() };
+        store.save_catalog(&codex, &ModelCatalog::default()).unwrap();
+        assert_eq!(store.cached_catalog(&claude).unwrap().catalog.default_model.as_deref(), Some("sonnet"));
+        assert!(store.cached_catalog(&codex).unwrap().catalog.default_model.is_none());
     }
 
     #[test]

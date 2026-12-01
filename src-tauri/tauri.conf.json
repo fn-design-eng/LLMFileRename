@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "LLMFileRename",
-  "version": "0.0.1-dev2",
-  "identifier": "local.llmfilerename.app",
+  "version": "0.0.1-dev3",
+  "identifier": "local.llmfilerename.desktop",
   "build": {
     "beforeDevCommand": "npm run dev",
     "devUrl": "http://127.0.0.1:1430",

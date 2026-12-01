@@ -27,6 +27,14 @@ export interface ModelChoice {
   efforts: string[];
 }
 
+export interface CachedCatalog {
+  provider: Provider;
+  scope: string;
+  catalog: ModelCatalog;
+  /** 取得日時（RFC 3339） */
+  fetchedAt: string;
+}
+
 export interface ModelCatalog {
   models: ModelChoice[];
   defaultModel: string | null;

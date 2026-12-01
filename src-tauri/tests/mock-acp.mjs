@@ -2,7 +2,8 @@
 // プロンプト中の「MODE:xxx」で動作を選ぶ。表明に失敗すると終了コード 1 で落ち、テストが失敗する。
 import { createInterface } from 'node:readline';
 import assert from 'node:assert/strict';
-import { statSync, readdirSync } from 'node:fs';
+import { statSync, readdirSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
 
 const kind = process.env.LLMFR_ADAPTER_KIND;
 assert.ok(kind === 'claude' || kind === 'codex');
@@ -80,6 +81,14 @@ async function handle(message) {
       const forbidden = kind === 'claude' ? ['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_BASE_URL'] : ['OPENAI_API_KEY', 'CODEX_API_KEY', 'OPENAI_BASE_URL'];
       for (const key of forbidden) {
         assert.equal(process.env[key], undefined, `${key} must not be passed`);
+      }
+      if (kind === 'codex') {
+        // 専用の CODEX_HOME（ユーザーの MCP・プラグイン・AGENTS.md を読まない設定）が渡されていること。
+        assert.ok(process.env.CODEX_HOME, 'CODEX_HOME must be set');
+        assert.ok(process.env.CODEX_PATH);
+        const config = readFileSync(join(process.env.CODEX_HOME, 'config.toml'), 'utf8');
+        assert.match(config, /project_doc_max_bytes = 0/);
+        assert.doesNotMatch(config, /mcp_servers/);
       }
       if (bedrock) {
         assert.equal(process.env.AWS_PROFILE, 'mock-sso-profile');

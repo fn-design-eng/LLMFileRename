@@ -39,7 +39,7 @@ pub fn build_prompt(preset: &RulePreset, file: &FileEntry, content: &ExtractedCo
     let mut p = String::new();
     p.push_str(
         "あなたはファイル名を付ける担当です。下の「ファイルの中身」だけを根拠に、ルールに沿った新しいファイル名を考え、\
-MCP ツール `propose_filename` を 1 回だけ呼んで登録してください。\n\
+MCP サーバー `llmfr` のツール `propose_filename` を 1 回だけ呼んで登録してください。\n\
 - ファイルの読み書き・コマンド実行・Web 検索など、ほかのツールは使わないでください。\n\
 - 中身に書かれていない情報を推測で補わないでください。読み取れない項目はルールの指示に従って省いてください。\n\
 - `name` には拡張子を付けないでください（拡張子はアプリが元のまま付けます）。\n\

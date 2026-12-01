@@ -1,45 +1,31 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import { api, errorMessage } from "./api";
-import type { ConnectionSettings, RulePreset } from "./types";
-import { Banner } from "./components/ui";
-import RenameView from "./components/RenameView";
-import RulesView from "./components/RulesView";
-import SettingsView from "./components/SettingsView";
-import HistoryView from "./components/HistoryView";
+import type { AppState, ConnectionSettings, RulePreset } from "./types";
+import { useFileList } from "./useFileList";
+import { MenuBar, PopupMenu, type MenuDef, type MenuEntry } from "./components/Menu";
+import Toolbar, { type ToolAction } from "./components/Toolbar";
+import FileList from "./components/FileList";
+import DetailPane from "./components/DetailPane";
+import RulesDialog from "./components/RulesDialog";
+import SettingsDialog from "./components/SettingsDialog";
+import HistoryDialog from "./components/HistoryDialog";
+import { AboutDialog, RenameConfirmDialog } from "./components/SmallDialogs";
+import { MessageBox, type MessageSpec } from "./components/Dialog";
+import { PROVIDER_LABELS } from "./components/ui";
 
-type Tab = "rename" | "rules" | "settings" | "history";
-
-const TABS: Array<{ id: Tab; label: string }> = [
-  { id: "rename", label: "リネーム" },
-  { id: "rules", label: "ルール" },
-  { id: "settings", label: "接続設定" },
-  { id: "history", label: "履歴" },
-];
+type DialogName = "rules" | "settings" | "history" | "about" | "rename" | null;
 
 export default function App() {
-  const [tab, setTab] = useState<Tab>("rename");
-  const [loaded, setLoaded] = useState(false);
+  const [initial, setInitial] = useState<AppState | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
-  const [version, setVersion] = useState("");
-  const [settings, setSettings] = useState<ConnectionSettings | null>(null);
-  const [presets, setPresets] = useState<RulePreset[]>([]);
-  const [selectedId, setSelectedId] = useState("");
-  const [settingsDirty, setSettingsDirty] = useState(false);
-  const [presetsDirty, setPresetsDirty] = useState(false);
-  const [historyKey, setHistoryKey] = useState(0);
-  const tabRefs = useRef<Record<Tab, HTMLButtonElement | null>>({ rename: null, rules: null, settings: null, history: null });
 
   const load = useCallback(async () => {
     try {
       setLoadError(null);
-      const s = await api.getState();
-      setSettings(s.settings);
-      setPresets(s.presets);
-      setSelectedId(s.selectedPresetId || s.presets[0]?.id || "");
-      setVersion(s.version);
-      setLoaded(true);
+      setInitial(await api.getState());
     } catch (e) {
-      setLoadError(`設定を読み込めませんでした: ${errorMessage(e)}`);
+      setLoadError(errorMessage(e));
     }
   }, []);
 
@@ -47,120 +33,369 @@ export default function App() {
     void load();
   }, [load]);
 
-  // タブ間のキーボード移動（← → Home End）
-  const onTabKey = (e: React.KeyboardEvent, index: number) => {
-    let next = -1;
-    if (e.key === "ArrowRight") next = (index + 1) % TABS.length;
-    else if (e.key === "ArrowLeft") next = (index - 1 + TABS.length) % TABS.length;
-    else if (e.key === "Home") next = 0;
-    else if (e.key === "End") next = TABS.length - 1;
-    if (next >= 0) {
-      e.preventDefault();
-      setTab(TABS[next].id);
-      tabRefs.current[TABS[next].id]?.focus();
+  if (initial) return <Shell initial={initial} />;
+  return (
+    <div className="app">
+      <div className="boot">
+        {loadError ? (
+          <>
+            <p>設定を読み込めませんでした。</p>
+            <p className="error-text">{loadError}</p>
+            <button type="button" className="btn" onClick={load}>
+              再読み込み
+            </button>
+          </>
+        ) : (
+          <p>読み込み中…</p>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function Shell({ initial }: { initial: AppState }) {
+  const [settings, setSettings] = useState<ConnectionSettings>(initial.settings);
+  const [presets, setPresets] = useState<RulePreset[]>(initial.presets);
+  const [presetId, setPresetId] = useState(initial.selectedPresetId || initial.presets[0]?.id || "");
+  const [recursive, setRecursive] = useState(true);
+  const [dialog, setDialog] = useState<DialogName>(null);
+  const [msg, setMsg] = useState<MessageSpec | null>(null);
+  const [statusText, setStatusText] = useState<string | null>(null);
+  const [historyKey, setHistoryKey] = useState(0);
+  const [ctx, setCtx] = useState<{ x: number; y: number } | null>(null);
+  const [detailHeight, setDetailHeight] = useState(230);
+  const mainRef = useRef<HTMLDivElement>(null);
+
+  const modalOpen = dialog !== null || msg !== null;
+  const preset = presets.find((p) => p.id === presetId) ?? presets[0] ?? null;
+
+  const showMessage = useCallback((m: MessageSpec) => setMsg(m), []);
+  const onStatus = useCallback((t: string | null) => setStatusText(t), []);
+  const onHistoryChanged = useCallback(() => setHistoryKey((k) => k + 1), []);
+
+  const list = useFileList({
+    settings,
+    preset,
+    recursive,
+    dropEnabled: !modalOpen,
+    onStatus,
+    onMessage: showMessage,
+    onHistoryChanged,
+  });
+  const { rows, sel, running, busy } = list;
+
+  // ---- ルール・設定の保存 ----
+  const selectPreset = (id: string) => {
+    setPresetId(id);
+    api.savePresets(presets, id).catch(() => undefined);
+  };
+  const applyPresets = async (next: RulePreset[], activeId: string) => {
+    await api.savePresets(next, activeId);
+    setPresets(next);
+    setPresetId(activeId);
+  };
+  const applySettings = async (s: ConnectionSettings) => {
+    await api.saveSettings(s);
+    setSettings(s);
+  };
+
+  // ---- コマンド ----
+  const focusRow = rows.find((r) => r.file.id === sel.focus) ?? rows.find((r) => sel.ids.has(r.file.id)) ?? null;
+
+  const beginRename = () => {
+    if (sel.focus && list.canEdit(sel.focus)) list.setEditingId(sel.focus);
+    else setStatusText("名前を変更できるのは、命名案のある行（または リネームに失敗した行）です。");
+  };
+
+  const requestRename = () => {
+    if (running || busy) return;
+    if (list.changing.length === 0) {
+      setStatusText("リネーム対象がありません。命名案を作成し、リネームする行にチェックを付けてください。");
+      return;
+    }
+    if (list.blocking.length > 0) {
+      showMessage({
+        kind: "warn",
+        title: "リネームを実行",
+        text: `チェックした行のうち ${list.blocking.length} 件に、使えない文字・予約名・重複などの問題があります。\n該当する行の「新しい名前」を直してから実行してください。`,
+      });
+      return;
+    }
+    setDialog("rename");
+  };
+
+  const quit = async () => {
+    try {
+      await getCurrentWindow().close();
+    } catch {
+      window.close();
     }
   };
 
-  const savePresets = async () => {
-    await api.savePresets(presets, selectedId);
-    setPresetsDirty(false);
+  const noRows = rows.length === 0;
+  const hasSel = sel.ids.size > 0;
+  const idle = !running && !busy;
+
+  // ---- キーボードショートカット（ウィンドウ全体） ----
+  const actions = useRef({ list, beginRename, requestRename, modalOpen, running, hasSel, idle });
+  actions.current = { list, beginRename, requestRename, modalOpen, running, hasSel, idle };
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const a = actions.current;
+      if (a.modalOpen) return;
+      const t = e.target as HTMLElement;
+      const inField = !!t.closest("input, textarea, select, [contenteditable='true']");
+      const inList = !!t.closest(".lv") || t === document.body || t === document.documentElement;
+      const ctrl = e.ctrlKey || e.metaKey;
+      if (e.key === "F5") {
+        e.preventDefault();
+        if (a.idle) void a.list.start();
+      } else if (ctrl && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "o") {
+        e.preventDefault();
+        if (a.idle) void a.list.pickFiles();
+      } else if (e.key === "Escape" && a.running && !inField) {
+        e.preventDefault();
+        void a.list.cancel();
+      } else if (ctrl && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "a" && !inField) {
+        e.preventDefault();
+        a.list.selectAll();
+      } else if (e.key === "F2" && !inField && inList) {
+        e.preventDefault();
+        a.beginRename();
+      } else if (e.key === "Delete" && !inField && inList) {
+        if (a.idle && a.hasSel) {
+          e.preventDefault();
+          a.list.removeSelected();
+        }
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
+
+  // 画面の既定の右クリックメニューは出さない
+  useEffect(() => {
+    const onCtx = (e: MouseEvent) => {
+      if (!(e.target as HTMLElement).closest("input, textarea")) e.preventDefault();
+    };
+    window.addEventListener("contextmenu", onCtx);
+    return () => window.removeEventListener("contextmenu", onCtx);
+  }, []);
+
+  // ---- メニュー ----
+  const menus: MenuDef[] = [
+    {
+      id: "file",
+      label: "ファイル",
+      key: "F",
+      items: [
+        { id: "add-files", label: "ファイルを追加…", shortcut: "Ctrl+O", disabled: !idle, onSelect: () => void list.pickFiles() },
+        { id: "add-folder", label: "フォルダを追加…", disabled: !idle, onSelect: () => void list.pickFolders() },
+        { id: "recursive", label: "フォルダ内のサブフォルダも含める", checked: recursive, onSelect: () => setRecursive((v) => !v) },
+        { type: "sep", id: "s1" },
+        { id: "clear", label: "一覧を空にする", disabled: !idle || noRows, onSelect: list.clearAll },
+        { type: "sep", id: "s2" },
+        { id: "quit", label: "終了", onSelect: () => void quit() },
+      ],
+    },
+    {
+      id: "edit",
+      label: "編集",
+      key: "E",
+      items: [
+        { id: "select-all", label: "すべて選択", shortcut: "Ctrl+A", disabled: noRows, onSelect: list.selectAll },
+        { id: "rename", label: "名前を変更", shortcut: "F2", disabled: !focusRow || !list.canEdit(focusRow.file.id), onSelect: beginRename },
+        { id: "remove", label: "一覧から外す", shortcut: "Delete", disabled: !idle || !hasSel, onSelect: list.removeSelected },
+      ],
+    },
+    {
+      id: "rules",
+      label: "ルール",
+      key: "R",
+      items: [
+        { id: "edit-rules", label: "ルールの編集…", disabled: running, onSelect: () => setDialog("rules") },
+        { type: "sep", id: "s3" },
+        ...presets.map<MenuEntry>((p) => ({
+          id: `preset-${p.id}`,
+          label: p.name || "（名前なし）",
+          checked: p.id === preset?.id,
+          radio: true,
+          disabled: running,
+          onSelect: () => selectPreset(p.id),
+        })),
+      ],
+    },
+    {
+      id: "tools",
+      label: "ツール",
+      key: "T",
+      items: [
+        { id: "start", label: "命名案を作成", shortcut: "F5", disabled: !idle || noRows, onSelect: () => void list.start() },
+        { id: "cancel", label: "中止", shortcut: "Esc", disabled: !running, onSelect: () => void list.cancel() },
+        { type: "sep", id: "s4" },
+        { id: "do-rename", label: "リネームを実行…", disabled: !idle || list.changing.length === 0, onSelect: requestRename },
+        { type: "sep", id: "s5" },
+        { id: "settings", label: "接続の設定…", onSelect: () => setDialog("settings") },
+        { id: "history", label: "履歴と元に戻す…", onSelect: () => setDialog("history") },
+      ],
+    },
+    {
+      id: "help",
+      label: "ヘルプ",
+      key: "H",
+      items: [{ id: "about", label: "バージョン情報…", onSelect: () => setDialog("about") }],
+    },
+  ];
+
+  const contextItems: MenuEntry[] = [
+    { id: "c-rename", label: "名前を変更", shortcut: "F2", disabled: !focusRow || !list.canEdit(focusRow.file.id), onSelect: beginRename },
+    { id: "c-remove", label: "一覧から外す", shortcut: "Delete", disabled: !idle || !hasSel, onSelect: list.removeSelected },
+    { type: "sep", id: "c-s1" },
+    {
+      id: "c-redo",
+      label: "命名案を作り直す",
+      disabled: !idle || !hasSel,
+      onSelect: () => void list.start(new Set(sel.ids)),
+    },
+  ];
+
+  // ---- ツールバー ----
+  const tools: Array<ToolAction | null> = [
+    { id: "add-files", label: "ファイルを追加", icon: "addFile", title: "ファイルを追加 (Ctrl+O)", disabled: !idle, onClick: () => void list.pickFiles() },
+    { id: "add-folder", label: "フォルダを追加", icon: "addFolder", title: "フォルダを追加", disabled: !idle, onClick: () => void list.pickFolders() },
+    null,
+    { id: "start", label: "命名案を作成", icon: "play", title: "命名案を作成 (F5)", disabled: !idle || noRows, onClick: () => void list.start() },
+    { id: "cancel", label: "中止", icon: "stop", title: "中止 (Esc)", disabled: !running, onClick: () => void list.cancel() },
+    null,
+    { id: "rename", label: "リネーム実行", icon: "rename", title: "チェックした行をリネーム", disabled: !idle || list.changing.length === 0, onClick: requestRename },
+    null,
+    { id: "rules", label: "ルール編集", icon: "rules", title: "ルールの編集", disabled: running, onClick: () => setDialog("rules") },
+    { id: "settings", label: "接続設定", icon: "settings", title: "接続の設定", onClick: () => setDialog("settings") },
+    { id: "history", label: "履歴", icon: "history", title: "履歴と元に戻す", onClick: () => setDialog("history") },
+  ];
+
+  // ---- 詳細ペインの高さ変更 ----
+  const clampHeight = (h: number) => {
+    const total = mainRef.current?.clientHeight ?? 600;
+    return Math.max(60, Math.min(h, total - 120));
   };
-  const saveSettings = async () => {
-    if (!settings) return;
-    await api.saveSettings(settings);
-    setSettingsDirty(false);
+  const onSplitDown = (e: React.PointerEvent) => {
+    e.preventDefault();
+    const el = e.currentTarget as HTMLElement;
+    el.setPointerCapture(e.pointerId);
+    const startY = e.clientY;
+    const startH = detailHeight;
+    const onMove = (ev: PointerEvent) => setDetailHeight(clampHeight(startH + startY - ev.clientY));
+    const onUp = () => {
+      el.removeEventListener("pointermove", onMove);
+      el.removeEventListener("pointerup", onUp);
+      el.removeEventListener("pointercancel", onUp);
+    };
+    el.addEventListener("pointermove", onMove);
+    el.addEventListener("pointerup", onUp);
+    el.addEventListener("pointercancel", onUp);
+  };
+  const onSplitKey = (e: React.KeyboardEvent) => {
+    if (e.key === "ArrowUp") setDetailHeight((h) => clampHeight(h + 16));
+    else if (e.key === "ArrowDown") setDetailHeight((h) => clampHeight(h - 16));
+    else return;
+    e.preventDefault();
   };
 
-  const changePresets = (next: RulePreset[], id: string) => {
-    // 選択だけの変更では「未保存」にしない
-    if (next !== presets) setPresetsDirty(true);
-    setPresets(next);
-    setSelectedId(id);
-  };
+  // ---- ステータスバー ----
+  const c = list.counts;
+  const countText = c.total === 0 ? "ファイルなし" : `${c.total} 件中 ${c.proposed} 件に命名案・失敗 ${c.failed} 件`;
+  const progressText = running ? `処理中: 完了 ${c.proposed + c.failed} / ${c.proposed + c.failed + c.busy} 件（Esc で中止）` : null;
+  const leftText = progressText ?? (busy ? "リネームを実行しています…" : (statusText ?? "準備完了"));
 
-  const selectPresetFromRename = (id: string) => {
-    setSelectedId(id);
-    if (!presetsDirty) api.savePresets(presets, id).catch(() => undefined);
-  };
+  const selectedCount = sel.ids.size;
+  const detailRow = focusRow;
+
+  const confirmRows = useMemo(() => list.changing, [list.changing]);
 
   return (
     <div className="app">
-      <header className="app-header">
-        <h1 className="app-title">LLMFileRename</h1>
-        <div role="tablist" aria-label="画面の切り替え" className="tabs">
-          {TABS.map((t, i) => (
-            <button
-              key={t.id}
-              type="button"
-              role="tab"
-              id={`tab-${t.id}`}
-              aria-selected={tab === t.id}
-              aria-controls={`panel-${t.id}`}
-              tabIndex={tab === t.id ? 0 : -1}
-              className="tab"
-              ref={(el) => {
-                tabRefs.current[t.id] = el;
-              }}
-              onClick={() => setTab(t.id)}
-              onKeyDown={(e) => onTabKey(e, i)}
-            >
-              {t.label}
-              {((t.id === "rules" && presetsDirty) || (t.id === "settings" && settingsDirty)) && (
-                <span aria-label="（未保存）"> ●</span>
-              )}
-            </button>
-          ))}
-        </div>
-        {version && <span className="app-version">v{version}</span>}
-      </header>
+      <MenuBar menus={menus} suspended={modalOpen} />
+      <Toolbar actions={tools} presets={presets} presetId={preset?.id ?? ""} presetDisabled={running} onPreset={selectPreset} />
 
-      <main className="app-main">
-        {loadError && (
-          <div className="stack" style={{ marginBottom: 16 }}>
-            <Banner kind="error" title="読み込みエラー">
-              {loadError}
-            </Banner>
-            <div>
-              <button type="button" className="btn outline" onClick={load}>
-                再読み込み
-              </button>
-            </div>
-          </div>
-        )}
-        {loaded && settings && (
-          <>
-            <div role="tabpanel" id="panel-rename" aria-labelledby="tab-rename" className="view" hidden={tab !== "rename"}>
-              <RenameView
-                active={tab === "rename"}
-                settings={settings}
-                presets={presets}
-                selectedPresetId={selectedId}
-                onSelectPreset={selectPresetFromRename}
-                onOpenSettings={() => setTab("settings")}
-                onHistoryChanged={() => setHistoryKey((k) => k + 1)}
-              />
-            </div>
-            <div role="tabpanel" id="panel-rules" aria-labelledby="tab-rules" className="view" hidden={tab !== "rules"}>
-              <RulesView presets={presets} selectedId={selectedId} dirty={presetsDirty} onChange={changePresets} onSave={savePresets} />
-            </div>
-            <div role="tabpanel" id="panel-settings" aria-labelledby="tab-settings" className="view view-narrow" hidden={tab !== "settings"}>
-              <SettingsView
-                settings={settings}
-                dirty={settingsDirty}
-                onChange={(s) => {
-                  setSettings(s);
-                  setSettingsDirty(true);
-                }}
-                onSave={saveSettings}
-              />
-            </div>
-            <div role="tabpanel" id="panel-history" aria-labelledby="tab-history" className="view view-narrow" hidden={tab !== "history"}>
-              <HistoryView active={tab === "history"} refreshKey={historyKey} />
-            </div>
-          </>
-        )}
-        {!loaded && !loadError && <p>読み込み中…</p>}
-      </main>
+      <div className="main" ref={mainRef}>
+        <div className="list-area">
+          <FileList
+            rows={rows}
+            sel={sel}
+            setSel={list.setSel}
+            editingId={list.editingId}
+            setEditingId={list.setEditingId}
+            issueMap={list.issueMap}
+            running={running}
+            dragOver={list.dragOver}
+            canEdit={list.canEdit}
+            allChecked={list.allChecked}
+            selectableCount={list.selectableCount}
+            onToggleAll={list.toggleAllChecked}
+            onChecked={list.setChecked}
+            onName={list.setName}
+            onContext={(x, y) => setCtx({ x, y })}
+          />
+        </div>
+        <div
+          className="splitter"
+          role="separator"
+          aria-orientation="horizontal"
+          aria-label="詳細ペインの高さ（上下キーで変更）"
+          aria-valuenow={detailHeight}
+          tabIndex={0}
+          onPointerDown={onSplitDown}
+          onKeyDown={onSplitKey}
+        />
+        <div className="detail-area" style={{ height: detailHeight }}>
+          <DetailPane row={detailRow} issues={detailRow ? list.issueMap.get(detailRow.file.id) : undefined} selectedCount={selectedCount} />
+        </div>
+      </div>
+
+      <div className="statusbar" role="status" aria-live="polite">
+        <div className="sb-panel sb-grow" title={leftText}>
+          {leftText}
+        </div>
+        <div className="sb-panel">{countText}</div>
+        <div className="sb-panel" title="接続先">
+          {PROVIDER_LABELS[settings.provider]}
+        </div>
+        <div className="sb-panel">モデル: {settings.model ?? "既定"}</div>
+        <div className="sb-panel">推論強度: {settings.effort ?? "既定"}</div>
+        <div className="sb-panel">v{initial.version}</div>
+      </div>
+
+      {ctx && <PopupMenu x={ctx.x} y={ctx.y} items={contextItems} label="一覧のメニュー" onClose={() => setCtx(null)} />}
+
+      {dialog === "rules" && (
+        <RulesDialog
+          presets={presets}
+          activeId={preset?.id ?? ""}
+          onApply={applyPresets}
+          onClose={() => setDialog(null)}
+          onMessage={showMessage}
+          onStatus={onStatus}
+        />
+      )}
+      {dialog === "settings" && (
+        <SettingsDialog settings={settings} onApply={applySettings} onClose={() => setDialog(null)} onMessage={showMessage} />
+      )}
+      {dialog === "history" && (
+        <HistoryDialog refreshKey={historyKey} onClose={() => setDialog(null)} onMessage={showMessage} onStatus={onStatus} />
+      )}
+      {dialog === "about" && <AboutDialog version={initial.version} onClose={() => setDialog(null)} />}
+      {dialog === "rename" && (
+        <RenameConfirmDialog
+          rows={confirmRows}
+          onOk={() => {
+            setDialog(null);
+            void list.doRename();
+          }}
+          onCancel={() => setDialog(null)}
+        />
+      )}
+      {msg && <MessageBox kind={msg.kind} title={msg.title} text={msg.text} onOk={() => setMsg(null)} />}
     </div>
   );
 }
