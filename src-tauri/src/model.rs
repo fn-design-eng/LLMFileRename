@@ -243,7 +243,8 @@ pub struct Proposal {
 
 /// 処理の進み具合（イベント `rename://progress` で画面に送る）。
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", tag = "status")]
+// rename_all は要素名（status の値）だけに効くので、中の項目名は rename_all_fields で camelCase にする。
+#[serde(rename_all = "camelCase", rename_all_fields = "camelCase", tag = "status")]
 #[allow(clippy::large_enum_variant)] // イベントとしてすぐ JSON にするだけなので Box にしない
 pub enum FileProgress {
     Extracting { file_id: String },
@@ -290,4 +291,22 @@ pub struct RenameBatch {
 pub struct RenamedPair {
     pub from: String,
     pub to: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 画面（src/types.ts）が期待する JSON の形になっているか。
+    #[test]
+    fn progress_event_uses_camel_case_fields() {
+        let value = serde_json::to_value(FileProgress::Failed {
+            file_id: "f1".into(),
+            message: "x".into(),
+        })
+        .unwrap();
+        assert_eq!(value, serde_json::json!({"status": "failed", "fileId": "f1", "message": "x"}));
+        let value = serde_json::to_value(FileProgress::Extracting { file_id: "f2".into() }).unwrap();
+        assert_eq!(value, serde_json::json!({"status": "extracting", "fileId": "f2"}));
+    }
 }

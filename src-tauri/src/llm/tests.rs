@@ -237,7 +237,9 @@ async fn live_claude_subscription_haiku_low() {
     let check = check_connection(&claude(None, None)).await;
     println!("LIVE check_connection: {check:?}");
     assert!(check.ok, "{}", check.message);
-    live_propose(claude(Some("haiku"), Some("low"))).await;
+    let model = std::env::var("LLMFR_LIVE_CLAUDE_MODEL").unwrap_or_else(|_| "haiku".into());
+    let effort = std::env::var("LLMFR_LIVE_CLAUDE_EFFORT").unwrap_or_else(|_| "low".into());
+    live_propose(claude(Some(&model), Some(&effort))).await;
 }
 
 #[tokio::test]

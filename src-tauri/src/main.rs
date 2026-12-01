@@ -230,7 +230,24 @@ fn cancel_proposals(state: State<'_, AppState>) {
 }
 
 fn emit(app: &AppHandle, progress: FileProgress) {
+    if let FileProgress::Failed { file_id, message } = &progress {
+        log_line(&format!("失敗 {file_id}: {message}"));
+    }
     let _ = app.emit(PROGRESS_EVENT, progress);
+}
+
+/// 設定フォルダの llmfr.log に 1 行追記する（不具合の調査用。1 MB を超えたら作り直す）。
+static LOG_PATH: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+fn log_line(text: &str) {
+    use std::io::Write;
+    let Some(path) = LOG_PATH.get() else { return };
+    if std::fs::metadata(path).is_ok_and(|m| m.len() > 1_000_000) {
+        let _ = std::fs::remove_file(path);
+    }
+    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(file, "{} {text}", chrono::Local::now().format("%Y-%m-%d %H:%M:%S"));
+    }
 }
 
 async fn run_proposals(
@@ -436,6 +453,9 @@ fn main() {
                 .ok()
                 .and_then(|exe| exe.parent().map(|d| d.join("pdfium.dll")))
                 .filter(|p| p.is_file());
+            let _ = std::fs::create_dir_all(&dir);
+            let _ = LOG_PATH.set(dir.join("llmfr.log"));
+            log_line(&format!("起動 v{}", app.package_info().version));
             app.manage(AppState { store: Store::new(dir), running: Mutex::new(None), pdfium_dll });
             Ok(())
         })
@@ -457,4 +477,41 @@ fn main() {
         ])
         .run(tauri::generate_context!())
         .expect("LLMFileRename を起動できませんでした");
+}
+
+#[cfg(test)]
+mod pipeline_tests {
+    use super::*;
+
+    /// 実ファイルで「取り出し → 指示文 → LLM」を通す確認用。
+    /// LLMFR_DEBUG_FILE にファイルのパス、LLMFR_PDFIUM_DLL に pdfium.dll を設定して実行する。
+    #[tokio::test]
+    #[ignore = "実ファイルと実機（Claude サブスク）が必要"]
+    async fn live_pipeline_on_debug_file() {
+        let Ok(path) = std::env::var("LLMFR_DEBUG_FILE") else { return };
+        let mut entries = Vec::new();
+        collect(Path::new(&path), false, true, &mut entries);
+        let file = entries.pop().expect("ファイルがありません");
+        let settings = ConnectionSettings {
+            model: Some("sonnet".into()),
+            effort: Some("medium".into()),
+            ..ConnectionSettings::default()
+        };
+        let options = extract::ExtractOptions { max_chars: settings.max_chars, max_images: settings.max_images, pdfium_dll: None };
+        let content = extract_file(&file, options).await;
+        let content = match content {
+            Ok(c) => c,
+            Err(e) => panic!("EXTRACT ERROR: {e}"),
+        };
+        println!("EXTRACT ok: chars={} images={} notes={:?}", content.text.chars().count(), content.images.len(), content.notes);
+        let preset = rules::builtin_presets().remove(0);
+        let mut agent = llm::Agent::start(&settings).await.expect("start");
+        let input = llm::ProposalInput { prompt: rules::build_prompt(&preset, &file, &content), images: content.images.clone() };
+        let result = agent.propose(input, &CancellationToken::new()).await;
+        agent.shutdown().await;
+        match result {
+            Ok(raw) => println!("PROPOSE ok: {} ({})", raw.name, raw.reason),
+            Err(e) => panic!("PROPOSE ERROR: {e}"),
+        }
+    }
 }
