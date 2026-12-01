@@ -1,6 +1,6 @@
 [package]
 name = "llm-file-rename"
-version = "0.0.1-dev4"
+version = "0.0.1-dev5"
 description = "LLMでファイルの中身を読み取り、ルールに沿ってファイル名を付け直すアプリ"
 license = "MIT"
 edition = "2021"
@@ -13,6 +13,7 @@ tauri-build = { version = "2", features = [] }
 # 画面・非同期
 tauri = { version = "2", features = [] }
 tauri-plugin-dialog = "2"
+tauri-plugin-opener = "2"
 tokio = { version = "1", features = ["io-util", "macros", "net", "process", "sync", "time", "rt-multi-thread", "fs"] }
 tokio-util = "0.7"
 serde = { version = "1", features = ["derive"] }

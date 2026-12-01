@@ -139,6 +139,14 @@ function Shell({ initial }: { initial: AppState }) {
     else setStatusText("名前を変更できるのは、命名案のある行（または リネームに失敗した行）です。");
   };
 
+  /** フォーカス行のファイルを開く（reveal ならフォルダを開いて選択）。 */
+  const openFocused = (reveal: boolean) => {
+    if (!focusRow) return;
+    api.openPath(focusRow.file.path, reveal).catch((e) =>
+      showMessage({ kind: "error", title: reveal ? "フォルダを開く" : "ファイルを開く", text: errorMessage(e) }),
+    );
+  };
+
   const requestRename = () => {
     if (running || busy) return;
     if (list.changing.length === 0) {
@@ -169,8 +177,8 @@ function Shell({ initial }: { initial: AppState }) {
   const idle = !running && !busy;
 
   // ---- キーボードショートカット（ウィンドウ全体） ----
-  const actions = useRef({ list, beginRename, requestRename, modalOpen, running, hasSel, idle });
-  actions.current = { list, beginRename, requestRename, modalOpen, running, hasSel, idle };
+  const actions = useRef({ list, beginRename, requestRename, openFocused, modalOpen, running, hasSel, idle });
+  actions.current = { list, beginRename, requestRename, openFocused, modalOpen, running, hasSel, idle };
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const a = actions.current;
@@ -191,6 +199,9 @@ function Shell({ initial }: { initial: AppState }) {
       } else if (ctrl && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "a" && !inField) {
         e.preventDefault();
         a.list.selectAll();
+      } else if (e.key === "Enter" && !ctrl && !e.altKey && !inField && inList) {
+        e.preventDefault();
+        a.openFocused(e.shiftKey);
       } else if (e.key === "F2" && !inField && inList) {
         e.preventDefault();
         a.beginRename();
@@ -223,6 +234,9 @@ function Shell({ initial }: { initial: AppState }) {
       items: [
         { id: "add-files", label: "ファイルを追加…", shortcut: "Ctrl+O", disabled: !idle, onSelect: () => void list.pickFiles() },
         { id: "add-folder", label: "フォルダを追加…", disabled: !idle, onSelect: () => void list.pickFolders() },
+        { type: "sep", id: "f-s0" },
+        { id: "open", label: "開く", shortcut: "Enter", disabled: !focusRow, onSelect: () => openFocused(false) },
+        { id: "reveal", label: "フォルダを開く", shortcut: "Shift+Enter", disabled: !focusRow, onSelect: () => openFocused(true) },
         { id: "recursive", label: "フォルダ内のサブフォルダも含める", checked: recursive, onSelect: () => setRecursive((v) => !v) },
         { type: "sep", id: "s1" },
         { id: "clear", label: "一覧を空にする", disabled: !idle || noRows, onSelect: list.clearAll },
@@ -280,6 +294,9 @@ function Shell({ initial }: { initial: AppState }) {
   ];
 
   const contextItems: MenuEntry[] = [
+    { id: "c-open", label: "開く", shortcut: "Enter", disabled: !focusRow, onSelect: () => openFocused(false) },
+    { id: "c-reveal", label: "フォルダを開く", shortcut: "Shift+Enter", disabled: !focusRow, onSelect: () => openFocused(true) },
+    { type: "sep", id: "c-s0" },
     { id: "c-rename", label: "名前を変更", shortcut: "F2", disabled: !focusRow || !list.canEdit(focusRow.file.id), onSelect: beginRename },
     { id: "c-remove", label: "一覧から外す", shortcut: "Delete", disabled: !idle || !hasSel, onSelect: list.removeSelected },
     { type: "sep", id: "c-s1" },
@@ -295,6 +312,7 @@ function Shell({ initial }: { initial: AppState }) {
   const tools: Array<ToolAction | null> = [
     { id: "add-files", label: "ファイルを追加", icon: "addFile", title: "ファイルを追加 (Ctrl+O)", disabled: !idle, onClick: () => void list.pickFiles() },
     { id: "add-folder", label: "フォルダを追加", icon: "addFolder", title: "フォルダを追加", disabled: !idle, onClick: () => void list.pickFolders() },
+    { id: "clear", label: "一覧をクリア", icon: "clear", title: "一覧を空にする（ファイルは削除しません）", disabled: !idle || noRows, onClick: list.clearAll },
     null,
     { id: "start", label: "命名案を作成", icon: "play", title: "命名案を作成 (F5)", disabled: !idle || noRows, onClick: () => void list.start() },
     { id: "cancel", label: "中止", icon: "stop", title: "中止 (Esc)", disabled: !running, onClick: () => void list.cancel() },
@@ -381,6 +399,7 @@ function Shell({ initial }: { initial: AppState }) {
             onChecked={list.setChecked}
             onName={list.setName}
             onContext={(x, y) => setCtx({ x, y })}
+            onOpen={() => openFocused(false)}
           />
         </div>
         <div

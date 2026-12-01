@@ -470,9 +470,29 @@ async fn undo_batch(id: String, state: State<'_, AppState>) -> Result<Vec<Rename
     Ok(outcomes)
 }
 
+/// 一覧のファイルを既定のアプリで開く（`reveal` なら、エクスプローラーでそのファイルを選んだ状態で開く）。
+#[tauri::command]
+fn open_path(path: String, reveal: bool, app: tauri::AppHandle) -> Result<(), String> {
+    use tauri_plugin_opener::OpenerExt;
+    let file = std::path::Path::new(&path);
+    if !file.is_file() {
+        return Err(format!("ファイルが見つかりません。
+{path}"));
+    }
+    let result = if reveal {
+        app.opener().reveal_item_in_dir(file)
+    } else {
+        app.opener().open_path(path.as_str(), None::<&str>)
+    };
+    result.map_err(|e| format!("開けませんでした。
+{path}
+{e}"))
+}
+
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_opener::init())
         .setup(|app| {
             let dir = app.path().app_config_dir()?;
             let pdfium_dll = std::env::current_exe()
@@ -501,6 +521,7 @@ fn main() {
             execute_renames,
             list_history,
             undo_batch,
+            open_path,
         ])
         .run(tauri::generate_context!())
         .expect("LLMFileRename を起動できませんでした");

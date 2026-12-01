@@ -11,7 +11,7 @@ export interface ToolAction {
   onClick: () => void;
 }
 
-/** 区切り線は null で表す。右端にルール（プリセット）のコンボボックスを置く。 */
+/** 区切り線は null で表す。2 段目にモデル・強度・ルールのドロップダウンを左詰めで置く。 */
 export default function Toolbar(props: {
   actions: Array<ToolAction | null>;
   presets: RulePreset[];
@@ -28,6 +28,7 @@ export default function Toolbar(props: {
 }) {
   const efforts = effortsFor(props.catalog, props.model);
   return (
+    <>
     <div className="toolbar" role="toolbar" aria-label="ツールバー">
       {props.actions.map((a, i) =>
         a === null ? (
@@ -49,7 +50,8 @@ export default function Toolbar(props: {
           </button>
         ),
       )}
-      <div className="tb-combos">
+    </div>
+    <div className="toolbar2" role="toolbar" aria-label="モデルとルール">
         <div className="tb-combo tb-model">
           <label htmlFor="tb-model">モデル:</label>
           <select
@@ -114,7 +116,7 @@ export default function Toolbar(props: {
             ))}
           </select>
         </div>
-      </div>
     </div>
+    </>
   );
 }

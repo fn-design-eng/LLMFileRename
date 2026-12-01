@@ -228,13 +228,18 @@ export default function SettingsDialog(props: Props) {
               )}
               <div className="btn-row">
                 <button type="button" className="btn" onClick={() => void doCheck(p)} disabled={checking[p]}>
-                  {checking[p] ? "確認中…" : "ログインを確認"}
+                  ログインを確認
                 </button>
                 <button type="button" className="btn" onClick={() => void doLoadModels(p)} disabled={loadingModels[p]}>
-                  {loadingModels[p] ? "取得中…" : "モデル一覧を取得"}
+                  モデル一覧を取得
                 </button>
                 <span className="inline-result" role="status">
-                  {checks[p]?.ok && (
+                  {/* ボタンの文字は変えず、進み具合はここに出す（ボタンの幅が変わらないように） */}
+                  {checking[p] ? (
+                    "ログインを確認しています…"
+                  ) : loadingModels[p] ? (
+                    "モデル一覧を取得しています…"
+                  ) : checks[p]?.ok && (
                     <>
                       <Icon name="info" /> 接続できます
                     </>
