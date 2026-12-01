@@ -274,14 +274,16 @@ pre:focus-visible {
   border-right: 1px solid var(--hilite);
   flex: none;
 }
-.tb-combos {
+.toolbar2 {
   display: flex;
   align-items: center;
-  gap: 8px;
-  margin-left: auto;
-  padding-left: 8px;
-  min-width: 0;
-  flex: 0 1 auto;
+  flex: none;
+  flex-wrap: nowrap;
+  gap: 12px;
+  padding: 2px 6px 3px;
+  border-bottom: 1px solid var(--shadow);
+  box-shadow: 0 1px 0 var(--hilite);
+  overflow: hidden;
 }
 .tb-combo {
   display: flex;
@@ -290,16 +292,16 @@ pre:focus-visible {
   min-width: 0;
 }
 .tb-model {
-  flex: 0 1 210px;
-  width: 210px;
+  flex: 0 1 280px;
+  width: 280px;
 }
 .tb-effort {
-  flex: 0 1 100px;
-  width: 100px;
+  flex: 0 1 130px;
+  width: 130px;
 }
 .tb-rule {
-  flex: 0 1 170px;
-  width: 170px;
+  flex: 0 1 420px;
+  width: 420px;
 }
 .tb-fetch {
   flex: none;
@@ -324,7 +326,7 @@ pre:focus-visible {
   display: block;
 }
 
-@media (max-width: 1080px) {
+@media (max-width: 820px) {
   .tb-label {
     display: none;
   }
@@ -419,8 +421,8 @@ pre:focus-visible {
   text-align: left;
   cursor: default;
 }
-.lv-th.right .lv-th-btn {
-  justify-content: flex-end;
+.lv-th.center .lv-th-btn {
+  justify-content: center;
 }
 .lv-th-btn:active {
   padding: 1px 5px 0 7px;
@@ -467,6 +469,9 @@ pre:focus-visible {
 }
 .lv-td.right {
   justify-content: flex-end;
+}
+.lv-td.mid {
+  justify-content: center;
 }
 .lv-td.low {
   color: var(--warn);
@@ -557,7 +562,10 @@ pre:focus-visible {
   box-shadow: 1px 1px 0 var(--hilite), inset 1px 1px 0 var(--hilite);
 }
 .group > legend {
+  /* 枠の内側の白線（box-shadow）が見出しの文字に重ならないよう、地の色で塗る */
+  position: relative;
   padding: 0 4px;
+  background: var(--face);
 }
 .group.wide {
   grid-column: 1 / -1;

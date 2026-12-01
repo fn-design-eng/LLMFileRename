@@ -6,6 +6,7 @@ export type IconName =
   | "play"
   | "stop"
   | "rename"
+  | "clear"
   | "rules"
   | "settings"
   | "history"
@@ -48,6 +49,13 @@ export function Icon({ name, size = 16 }: { name: IconName; size?: number }) {
         <>
           <path d={PAGE} fill="#fff" stroke="#404040" />
           <path d="M5.5 9.5l2.2 2.2 3.8-4.4" stroke="#1a7a1a" strokeWidth="1.8" />
+        </>
+      )}
+      {name === "clear" && (
+        <>
+          <path d="M2.5 3.5h11v10h-11z" fill="#fff" stroke="#404040" />
+          <path d="M4.5 6h7M4.5 8.5h7M4.5 11h7" stroke="#a0a0a0" />
+          <path d="M8.5 7.5l5 5M13.5 7.5l-5 5" stroke="#c22" strokeWidth="1.8" />
         </>
       )}
       {name === "rules" && (

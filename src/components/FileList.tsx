@@ -21,7 +21,7 @@ interface Col {
   label: string;
   width: number;
   sort?: SortKey;
-  align?: "right";
+  align?: "center";
 }
 
 const INITIAL_COLS: Col[] = [
@@ -29,7 +29,7 @@ const INITIAL_COLS: Col[] = [
   { id: "name", label: "元の名前", width: 230, sort: "name" },
   { id: "newName", label: "新しい名前", width: 290, sort: "newName" },
   { id: "status", label: "状態", width: 104, sort: "status" },
-  { id: "confidence", label: "確度", width: 56, sort: "confidence", align: "right" },
+  { id: "confidence", label: "確度", width: 56, sort: "confidence", align: "center" },
   { id: "kind", label: "種類", width: 84, sort: "kind" },
   { id: "folder", label: "フォルダ", width: 320, sort: "folder" },
 ];
@@ -52,6 +52,8 @@ interface Props {
   onChecked: (id: string, checked: boolean) => void;
   onName: (id: string, name: string) => void;
   onContext: (x: number, y: number) => void;
+  /** 行をダブルクリックしたとき（新しい名前の列を除く）にファイルを開く。 */
+  onOpen: () => void;
 }
 
 export default function FileList(props: Props) {
@@ -74,9 +76,40 @@ export default function FileList(props: Props) {
     .join(" ");
   const minWidth = cols.reduce((n, c) => n + c.width, 0);
 
+  // 境界のダブルクリック（列幅を中身に合わせる）を見分けるための前回の押下
+  const lastGrip = useRef<{ index: number; time: number } | null>(null);
+
+  /** 列の見出しと全行の中身が収まる幅にする（Windows のリストビューと同じ動き）。 */
+  const fitColumn = (index: number) => {
+    const grid = gridRef.current;
+    if (!grid) return;
+    const ctx = document.createElement("canvas").getContext("2d");
+    if (!ctx) return;
+    ctx.font = getComputedStyle(grid).font;
+    const measure = (el: Element | null) => {
+      if (!el) return 0;
+      const icons = el.querySelectorAll(".cell-icon, .lv-sort").length;
+      return ctx.measureText(el.textContent ?? "").width + icons * 19;
+    };
+    let w = measure(grid.querySelector(`.lv-head > :nth-child(${index + 1}) .lv-th-btn`)) + 14;
+    grid.querySelectorAll(`.lv-row > :nth-child(${index + 1})`).forEach((cell) => {
+      w = Math.max(w, measure(cell) + 14);
+    });
+    const width = Math.max(MIN_COL, Math.ceil(w));
+    setCols((prev) => prev.map((c, i) => (i === index ? { ...c, width } : c)));
+  };
+
   const startResize = (e: React.PointerEvent, index: number) => {
     e.preventDefault();
     e.stopPropagation();
+    const now = e.timeStamp;
+    const last = lastGrip.current;
+    if (last && last.index === index && now - last.time < 500) {
+      lastGrip.current = null;
+      fitColumn(index);
+      return;
+    }
+    lastGrip.current = { index, time: now };
     const target = e.currentTarget as HTMLElement;
     target.setPointerCapture(e.pointerId);
     const startX = e.clientX;
@@ -163,7 +196,7 @@ export default function FileList(props: Props) {
             <div
               key={c.id}
               role="columnheader"
-              className={`lv-th${c.align === "right" ? " right" : ""}`}
+              className={`lv-th${c.align === "center" ? " center" : ""}`}
               aria-sort={sort && c.sort === sort.key ? (sort.dir === "asc" ? "ascending" : "descending") : undefined}
             >
               {c.id === "check" ? (
@@ -196,6 +229,7 @@ export default function FileList(props: Props) {
                   role="separator"
                   aria-orientation="vertical"
                   aria-label={`${c.label}の列幅`}
+                  title="ドラッグで列幅を変更、ダブルクリックで中身に合わせる"
                   tabIndex={-1}
                   onPointerDown={(e) => startResize(e, i)}
                   onKeyDown={(e) => resizeByKey(e, i)}
@@ -219,6 +253,7 @@ export default function FileList(props: Props) {
             sel={sel}
             setSel={setSel}
             onContextMenu={rowContext}
+            onOpen={props.onOpen}
             onChecked={props.onChecked}
             onName={props.onName}
             onStartEdit={(id) => setEditingId(id)}
@@ -252,6 +287,7 @@ const ListRow = memo(function ListRow(props: {
   sel: Selection;
   setSel: (s: Selection) => void;
   onContextMenu: (e: React.MouseEvent, id: string) => void;
+  onOpen: () => void;
   onChecked: (id: string, checked: boolean) => void;
   onName: (id: string, name: string) => void;
   onStartEdit: (id: string) => void;
@@ -274,8 +310,9 @@ const ListRow = memo(function ListRow(props: {
       style={{ gridTemplateColumns: props.template }}
       onClick={(e) => props.setSel(clickSelect(props.sel, props.order, id, { ctrl: e.ctrlKey || e.metaKey, shift: e.shiftKey }))}
       onContextMenu={(e) => props.onContextMenu(e, id)}
+      onDoubleClick={props.onOpen}
     >
-      <div role="gridcell" className="lv-td center" onClick={(e) => e.stopPropagation()}>
+      <div role="gridcell" className="lv-td center" onClick={(e) => e.stopPropagation()} onDoubleClick={(e) => e.stopPropagation()}>
         <input
           type="checkbox"
           aria-label={`${r.file.name} をリネーム対象にする`}
@@ -291,7 +328,11 @@ const ListRow = memo(function ListRow(props: {
         role="gridcell"
         className="lv-td"
         title={issueText || r.newName}
-        onDoubleClick={() => props.editable && props.onStartEdit(id)}
+        onDoubleClick={(e) => {
+          // 新しい名前の列はその場で名前を編集する（ファイルは開かない）
+          e.stopPropagation();
+          if (props.editable) props.onStartEdit(id);
+        }}
       >
         {props.editing ? (
           <CellEditor value={r.newName} label={`${r.file.name} の新しい名前`} onCommit={(v) => props.onName(id, v)} onEnd={props.onEndEdit} />
@@ -316,7 +357,7 @@ const ListRow = memo(function ListRow(props: {
         )}
         {STATUS_LABEL[r.status]}
       </div>
-      <div role="gridcell" className={`lv-td right${lowConfidence ? " low" : ""}`}>
+      <div role="gridcell" className={`lv-td mid${lowConfidence ? " low" : ""}`}>
         {r.proposal ? `${Math.round(r.proposal.confidence * 100)}%` : <span className="dim">―</span>}
       </div>
       <div role="gridcell" className="lv-td">

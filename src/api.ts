@@ -51,6 +51,7 @@ export const api = {
     }),
   listHistory: () => invoke<RenameBatch[]>("list_history"),
   undoBatch: (id: string) => invoke<RenameOutcome[]>("undo_batch", { id }),
+  openPath: (path: string, reveal: boolean) => invoke<void>("open_path", { path, reveal }),
 };
 
 export function onProgress(cb: (p: FileProgress) => void): Promise<UnlistenFn> {
