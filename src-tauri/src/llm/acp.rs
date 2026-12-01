@@ -138,6 +138,41 @@ async fn adapter_entry(adapter: Adapter, launch: &Launch) -> Result<PathBuf, Str
     Ok(entry)
 }
 
+/// Claude Code は会話を記録しない設定（`persistSession: false`）でも、作業フォルダーごとに
+/// `~/.claude/projects/` に空のフォルダーを作るので、本アプリの作業フォルダーの分を消す。
+/// 中身のあるフォルダーは消さない（`remove_dir` は空のフォルダーしか消せない）。
+fn remove_empty_claude_projects() {
+    let config = std::env::var_os("CLAUDE_CONFIG_DIR")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("USERPROFILE").map(|home| PathBuf::from(home).join(".claude")));
+    let Some(projects) = config.map(|dir| dir.join("projects")) else { return };
+    let prefix = claude_project_name(&std::env::temp_dir().join("llmfr-"));
+    let Ok(entries) = std::fs::read_dir(&projects) else { return };
+    for entry in entries.flatten() {
+        if entry.file_name().to_string_lossy().starts_with(&prefix) {
+            remove_empty_dirs(&entry.path());
+        }
+    }
+}
+
+/// 空のフォルダーだけを下から消す（中に `memory` などの空のフォルダーができるため）。
+/// ファイルが 1 つでもあれば、そのフォルダーは消さない。リンクの先はたどらない。
+fn remove_empty_dirs(dir: &std::path::Path) {
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            if entry.file_type().is_ok_and(|t| t.is_dir() && !t.is_symlink()) {
+                remove_empty_dirs(&entry.path());
+            }
+        }
+    }
+    let _ = std::fs::remove_dir(dir);
+}
+
+/// Claude Code が `~/.claude/projects/` に作るフォルダー名（英数字以外を `-` にしたもの）。
+fn claude_project_name(path: &std::path::Path) -> String {
+    path.to_string_lossy().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect()
+}
+
 /// 起動と同時に作り、Drop で消す作業フォルダー。
 fn make_root() -> Result<PathBuf, String> {
     let root = std::env::temp_dir().join(format!("llmfr-{}", Uuid::new_v4()));
@@ -165,6 +200,7 @@ fn kill_and_cleanup(pid: Option<u32>, root: PathBuf, release_codex: bool) {
             // プロセスが止まってから、更新されたログイン情報を通常の Codex へ戻す。
             codexhome::release();
         }
+        remove_empty_claude_projects();
         for _ in 0..10 {
             if std::fs::remove_dir_all(&root).is_ok() || !root.exists() {
                 return;
@@ -865,6 +901,28 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn removes_only_empty_folders() {
+        let dir = tempfile::tempdir().unwrap();
+        let empty = dir.path().join("a");
+        std::fs::create_dir_all(empty.join("memory")).unwrap();
+        let used = dir.path().join("b");
+        std::fs::create_dir_all(used.join("memory")).unwrap();
+        std::fs::write(used.join("memory").join("x.md"), "x").unwrap();
+        super::remove_empty_dirs(&empty);
+        super::remove_empty_dirs(&used);
+        assert!(!empty.exists());
+        assert!(used.join("memory").join("x.md").is_file());
+    }
+
+    #[test]
+    fn claude_project_folder_names() {
+        assert_eq!(
+            super::claude_project_name(std::path::Path::new(r"C:\Users\user1\AppData\Local\Temp\llmfr-")),
+            "C--Users-user1-AppData-Local-Temp-llmfr-"
+        );
+    }
 
     #[test]
     fn only_own_tool_is_allowed() {

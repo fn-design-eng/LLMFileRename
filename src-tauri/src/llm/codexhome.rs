@@ -16,6 +16,22 @@ use serde_json::{json, Value};
 const AUTH: &str = "auth.json";
 const RECORD: &str = "llmfr-sync.json";
 
+/// 専用フォルダーで残すもの（ログイン情報・設定・同期の記録・モデル一覧など、動かすのに要るもの）。
+/// ほかは Codex の会話の記録（命名に使った本文・画像の写しを含む）なので、使い終わったら消す。
+const KEEP: &[&str] = &[
+    AUTH,
+    "config.toml",
+    RECORD,
+    "installation_id",
+    "models_cache.json",
+    "version.json",
+    ".sandbox",
+    ".sandbox_migration",
+    ".sandbox-bin",
+    ".sandbox-secrets",
+    "skills",
+];
+
 /// 専用フォルダーを使っている接続の数。同期はこの Mutex で直列化する。
 static USERS: Mutex<u32> = Mutex::new(0);
 
@@ -62,10 +78,60 @@ pub(crate) fn acquire() -> Result<PathBuf, String> {
     let normal = normal_dir()?;
     let mut users = USERS.lock().unwrap_or_else(|e| e.into_inner());
     if *users == 0 {
+        // 前回、途中で終わって残った会話の記録があれば消してから使う。
+        clear_records(&normal, &dedicated);
         sync_in(&normal, &dedicated)?;
     }
     *users += 1;
     Ok(dedicated)
+}
+
+/// フォルダーを中身ごと消す。`remove_dir_all` が環境によって失敗する
+/// （OS エラー 4395 など）ことがあるので、そのときは 1 つずつ消す。
+/// リンク（ジャンクションなど）の先はたどらない。
+fn remove_tree(path: &Path) -> std::io::Result<()> {
+    if std::fs::remove_dir_all(path).is_ok() || !path.exists() {
+        return Ok(());
+    }
+    for entry in std::fs::read_dir(path)?.flatten() {
+        let child = entry.path();
+        let _ = match entry.file_type() {
+            Ok(t) if t.is_dir() && !t.is_symlink() => remove_tree(&child),
+            Ok(t) if t.is_symlink() && child.is_dir() => std::fs::remove_dir(&child),
+            _ => std::fs::remove_file(&child),
+        };
+    }
+    std::fs::remove_dir(path)
+}
+
+/// 専用フォルダーから、会話の記録（`KEEP` 以外のすべて）を消す。
+/// 専用フォルダーが通常の Codex と同じ場所なら何もしない（普段の記録を消さない）。
+/// Codex のプロセスが終わりきるまでファイルを消せないことがあるので、少しだけやり直す。
+pub(crate) fn clear_records(normal: &Path, dedicated: &Path) {
+    if same_dir(normal, dedicated) {
+        return;
+    }
+    for attempt in 0..4 {
+        let Ok(entries) = std::fs::read_dir(dedicated) else { return };
+        let mut left = false;
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if KEEP.iter().any(|keep| name.eq_ignore_ascii_case(keep)) {
+                continue;
+            }
+            let path = entry.path();
+            let removed = if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                remove_tree(&path)
+            } else {
+                std::fs::remove_file(&path)
+            };
+            left |= removed.is_err() && path.exists();
+        }
+        if !left || attempt == 3 {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(150));
+    }
 }
 
 /// テスト用: 同期はせず、設定ファイルだけを書いた専用フォルダーを用意する。
@@ -106,6 +172,8 @@ pub(crate) fn release() {
     if *users == 0 {
         if let (Ok(dedicated), Ok(normal)) = (dedicated_dir(), normal_dir()) {
             let _ = sync_out(&normal, &dedicated);
+            // 会話の記録（命名に使った本文・画像の写し）を残さない。
+            clear_records(&normal, &dedicated);
         }
     }
 }
@@ -255,6 +323,29 @@ mod tests {
     }
 
     #[test]
+    fn clears_conversation_records_but_keeps_login_and_settings() {
+        let (_dir, normal, dedicated) = setup(&auth("chatgpt", "r1", "t1"));
+        sync_in(&normal, &dedicated).unwrap();
+        std::fs::create_dir_all(dedicated.join("sessions").join("2026")).unwrap();
+        std::fs::write(dedicated.join("sessions").join("2026").join("rollout.jsonl"), "本文").unwrap();
+        std::fs::write(dedicated.join("state_5.sqlite"), "x").unwrap();
+        std::fs::write(dedicated.join("session_index.jsonl"), "x").unwrap();
+        std::fs::write(dedicated.join("models_cache.json"), "{}").unwrap();
+        clear_records(&normal, &dedicated);
+        let mut left: Vec<String> = std::fs::read_dir(&dedicated)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        left.sort();
+        assert_eq!(left, [AUTH, "config.toml", RECORD, "models_cache.json"]);
+
+        // 通常の Codex のフォルダーと同じ場所なら何も消さない
+        std::fs::write(normal.join("history.jsonl"), "普段の記録").unwrap();
+        clear_records(&normal, &normal);
+        assert!(normal.join("history.jsonl").is_file());
+    }
+
+    #[test]
     fn copies_login_and_writes_isolated_config() {
         let a = auth("chatgpt", "2026-01-01T00:00:00Z", "t1");
         let (_r, normal, ded) = setup(&a);
@@ -335,3 +426,4 @@ mod tests {
         assert_eq!(std::fs::read(ded.join(AUTH)).unwrap(), refreshed);
     }
 }
+

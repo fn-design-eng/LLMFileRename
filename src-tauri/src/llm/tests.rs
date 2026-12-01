@@ -236,6 +236,18 @@ async fn live_propose(settings: ConnectionSettings) -> RawProposal {
         .await
         .expect("propose");
     agent.shutdown().await;
+    // 後片付け（別スレッド）が終わるのを待ってから、会話の記録が残っていないことを確かめる。
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    if settings.provider == Provider::ChatGptSubscription {
+        let home = super::codexhome::dedicated_dir().unwrap();
+        let left: Vec<String> = std::fs::read_dir(&home)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with("sessions") || name.contains(".sqlite") || name.starts_with("session_index"))
+            .collect();
+        println!("LIVE codex records left: {left:?}");
+    }
     println!(
         "LIVE {:?}: name={} confidence={} model={:?} effort={:?} reason={} elapsed={:.1}s",
         settings.provider,
