@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { api, errorMessage } from "./api";
-import type { AppState, ConnectionSettings, RulePreset } from "./types";
+import type { AppState, ConnectionSettings, ModelCatalog, RulePreset } from "./types";
 import { useFileList } from "./useFileList";
 import { MenuBar, PopupMenu, type MenuDef, type MenuEntry } from "./components/Menu";
 import Toolbar, { type ToolAction } from "./components/Toolbar";
@@ -13,6 +13,7 @@ import HistoryDialog from "./components/HistoryDialog";
 import { AboutDialog, RenameConfirmDialog } from "./components/SmallDialogs";
 import { MessageBox, type MessageSpec } from "./components/Dialog";
 import { PROVIDER_LABELS } from "./components/ui";
+import TitleBar from "./components/TitleBar";
 
 type DialogName = "rules" | "settings" | "history" | "about" | "rename" | null;
 
@@ -55,6 +56,10 @@ export default function App() {
 
 function Shell({ initial }: { initial: AppState }) {
   const [settings, setSettings] = useState<ConnectionSettings>(initial.settings);
+  // ツールバーで選ぶ「今回の実行で使う」モデルと推論強度。起動時は接続先の規定。この起動中だけ有効。
+  const [runModel, setRunModel] = useState<string | null>(initial.settings.defaults?.[initial.settings.provider]?.model ?? null);
+  const [runEffort, setRunEffort] = useState<string | null>(initial.settings.defaults?.[initial.settings.provider]?.effort ?? null);
+  const [catalog, setCatalog] = useState<ModelCatalog | null>(null);
   const [presets, setPresets] = useState<RulePreset[]>(initial.presets);
   const [presetId, setPresetId] = useState(initial.selectedPresetId || initial.presets[0]?.id || "");
   const [recursive, setRecursive] = useState(true);
@@ -73,8 +78,32 @@ function Shell({ initial }: { initial: AppState }) {
   const onStatus = useCallback((t: string | null) => setStatusText(t), []);
   const onHistoryChanged = useCallback(() => setHistoryKey((k) => k + 1), []);
 
+  const runSettings = useMemo<ConnectionSettings>(() => ({ ...settings, model: runModel, effort: runEffort }), [settings, runModel, runEffort]);
+
+  // 現在の接続先の保存済みモデル一覧。新しい値が届くまで前の値を保つ（ちらつき防止）。
+  const reloadCatalog = useCallback(() => {
+    api
+      .cachedModels(settings)
+      .then((c) => setCatalog(c?.catalog ?? null))
+      .catch(() => undefined);
+  }, [settings]);
+  useEffect(() => {
+    reloadCatalog();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [settings.provider, settings.bedrock.profile, settings.bedrock.region]);
+  useEffect(() => {
+    if (dialog === null) reloadCatalog();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [dialog]);
+
+  const changeModel = (id: string | null) => {
+    setRunModel(id);
+    const m = catalog?.models.find((x) => x.id === id);
+    if (!m || (runEffort && !m.efforts.includes(runEffort))) setRunEffort(null);
+  };
+
   const list = useFileList({
-    settings,
+    settings: runSettings,
     preset,
     recursive,
     dropEnabled: !modalOpen,
@@ -97,6 +126,9 @@ function Shell({ initial }: { initial: AppState }) {
   const applySettings = async (s: ConnectionSettings) => {
     await api.saveSettings(s);
     setSettings(s);
+    // ツールバーの現在値も、使う接続先の新しい規定に合わせる
+    setRunModel(s.defaults[s.provider].model);
+    setRunEffort(s.defaults[s.provider].effort);
   };
 
   // ---- コマンド ----
@@ -315,8 +347,21 @@ function Shell({ initial }: { initial: AppState }) {
 
   return (
     <div className="app">
+      <TitleBar ruleName={preset?.name ?? ""} />
       <MenuBar menus={menus} suspended={modalOpen} />
-      <Toolbar actions={tools} presets={presets} presetId={preset?.id ?? ""} presetDisabled={running} onPreset={selectPreset} />
+      <Toolbar
+        actions={tools}
+        presets={presets}
+        presetId={preset?.id ?? ""}
+        presetDisabled={running}
+        onPreset={selectPreset}
+        catalog={catalog}
+        model={runModel}
+        effort={runEffort}
+        onModel={changeModel}
+        onEffort={setRunEffort}
+        onOpenSettings={() => setDialog("settings")}
+      />
 
       <div className="main" ref={mainRef}>
         <div className="list-area">
@@ -361,8 +406,10 @@ function Shell({ initial }: { initial: AppState }) {
         <div className="sb-panel" title="接続先">
           {PROVIDER_LABELS[settings.provider]}
         </div>
-        <div className="sb-panel">モデル: {settings.model ?? "既定"}</div>
-        <div className="sb-panel">推論強度: {settings.effort ?? "既定"}</div>
+        <div className="sb-panel" title={runModel ?? ""}>
+          モデル: {runModel ? (catalog?.models.find((m) => m.id === runModel)?.name ?? runModel) : catalog ? "既定" : "未取得"}
+        </div>
+        <div className="sb-panel">推論強度: {runEffort ?? "既定"}</div>
         <div className="sb-panel">v{initial.version}</div>
       </div>
 

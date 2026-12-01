@@ -9,10 +9,19 @@ export interface BedrockSettings {
   smallFastModelId: string;
 }
 
+export interface ModelDefault {
+  model: string | null;
+  effort: string | null;
+}
+
+/** 接続先ごとの規定（起動時に選ばれるモデルと推論強度） */
+export type ProviderDefaults = Record<Provider, ModelDefault>;
+
 export interface ConnectionSettings {
   provider: Provider;
   model: string | null;
   effort: string | null;
+  defaults: ProviderDefaults;
   bedrock: BedrockSettings;
   timeoutSecs: number;
   maxChars: number;

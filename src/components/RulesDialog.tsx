@@ -4,6 +4,8 @@ import { api, errorMessage } from "../api";
 import type { DateFallback, NamingExample, RulePreset } from "../types";
 import { Dialog, MessageBox, type MessageSpec } from "./Dialog";
 import { newId } from "./ui";
+import ComboBox from "./ComboBox";
+import { DATE_FORMATS, formatSample } from "../dateformat";
 
 const FALLBACK_LABELS: Record<DateFallback, string> = {
   modified: "ファイルの更新日を使う",
@@ -160,6 +162,7 @@ export default function RulesDialog(props: Props) {
     if (n >= 0) {
       e.preventDefault();
       setCurrentId(draft[n].id);
+      setPreview(null);
     }
   };
 
@@ -209,7 +212,7 @@ export default function RulesDialog(props: Props) {
                   role="option"
                   aria-selected={p.id === current?.id}
                   className={`lb-item${p.id === current?.id ? " selected" : ""}`}
-                  onClick={() => setCurrentId(p.id)}
+                  onClick={() => { setCurrentId(p.id); setPreview(null); }}
                 >
                   {p.name || "（名前なし）"}
                 </li>
@@ -244,7 +247,7 @@ export default function RulesDialog(props: Props) {
                   <label htmlFor="r-name">名前</label>
                   <div>
                     <input id="r-name" className="input" value={current.name} aria-invalid={nameEmpty || undefined} onChange={(e) => update({ name: e.target.value })} />
-                    {nameEmpty && <div className="error-text">名前を入力してください</div>}
+                    <div className="error-text slot">{nameEmpty ? "名前を入力してください" : ""}</div>
                   </div>
                   <label htmlFor="r-desc">説明</label>
                   <input id="r-desc" className="input" value={current.description} onChange={(e) => update({ description: e.target.value })} />
@@ -258,24 +261,14 @@ export default function RulesDialog(props: Props) {
                       aria-invalid={templateEmpty || undefined}
                       onChange={(e) => update({ template: e.target.value })}
                     />
-                    {templateEmpty ? (
-                      <div className="error-text">書式を入力してください</div>
-                    ) : (
-                      <div id="r-template-hint" className="hint">
-                        例: {"{日付}_{取引先}_{件名}"}（波括弧の項目は LLM が中身から埋めます）
-                      </div>
-                    )}
+                    <div id="r-template-hint" className={`slot ${templateEmpty ? "error-text" : "hint"}`}>
+                      {templateEmpty ? "書式を入力してください" : "例: {日付}_{取引先}_{件名}（波括弧の項目は LLM が中身から埋めます）"}
+                    </div>
                   </div>
                   <label htmlFor="r-datefmt">日付の形式</label>
-                  <div>
-                    <input id="r-datefmt" className="input mono short" list="date-formats" value={current.dateFormat} onChange={(e) => update({ dateFormat: e.target.value })} />
-                    <datalist id="date-formats">
-                      <option value="yyyyMMdd" />
-                      <option value="yyyy-MM-dd" />
-                      <option value="yyMMdd" />
-                      <option value="yyyyMM" />
-                      <option value="yyyy年M月d日" />
-                    </datalist>
+                  <div className="combo-row">
+                    <ComboBox id="r-datefmt" className="short" value={current.dateFormat} options={DATE_FORMATS} onChange={(v) => update({ dateFormat: v })} />
+                    <span className="hint">例: {formatSample(current.dateFormat) || "（空）"}</span>
                   </div>
                   <label htmlFor="r-fallback">日付が無いとき</label>
                   <select id="r-fallback" className="select" value={current.dateFallback} onChange={(e) => update({ dateFallback: e.target.value as DateFallback })}>
@@ -346,11 +339,9 @@ export default function RulesDialog(props: Props) {
                     プレビューを更新
                   </button>
                 </div>
-                {preview !== null && (
-                  <pre className="prompt-preview" tabIndex={0} aria-label="プロンプトのプレビュー">
-                    {preview}
-                  </pre>
-                )}
+                <pre className="prompt-preview" tabIndex={0} aria-label="プロンプトのプレビュー">
+                  {preview ?? "（「プレビューを更新」を押すと、ここに表示されます）"}
+                </pre>
               </fieldset>
             </form>
           ) : (

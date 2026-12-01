@@ -49,6 +49,25 @@ pub struct ConnectionSettings {
     pub max_images: usize,
     /// 同時に処理するファイル数。
     pub concurrency: usize,
+    /// 接続先ごとの規定のモデル・推論強度（起動時にツールバーで選ばれる値）。
+    /// 上の `model` / `effort` は今回の実行で使う値で、画面がこの規定値から作る。
+    pub defaults: ProviderDefaults,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ModelPreference {
+    pub model: Option<String>,
+    pub effort: Option<String>,
+}
+
+/// キー名は `Provider` の JSON 表記と同じにしてある（画面で `defaults[provider]` と引ける）。
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ProviderDefaults {
+    pub claude_subscription: ModelPreference,
+    pub claude_bedrock: ModelPreference,
+    pub chat_gpt_subscription: ModelPreference,
 }
 
 impl Default for ConnectionSettings {
@@ -62,6 +81,7 @@ impl Default for ConnectionSettings {
             max_chars: 6000,
             max_images: 2,
             concurrency: 2,
+            defaults: ProviderDefaults::default(),
         }
     }
 }
@@ -306,6 +326,11 @@ mod tests {
         })
         .unwrap();
         assert_eq!(value, serde_json::json!({"status": "failed", "fileId": "f1", "message": "x"}));
+        let defaults = serde_json::to_value(ProviderDefaults::default()).unwrap();
+        for provider in [Provider::ClaudeSubscription, Provider::ClaudeBedrock, Provider::ChatGptSubscription] {
+            let key = serde_json::to_value(provider).unwrap();
+            assert!(defaults.get(key.as_str().unwrap()).is_some(), "{key}");
+        }
         let value = serde_json::to_value(FileProgress::Extracting { file_id: "f2".into() }).unwrap();
         assert_eq!(value, serde_json::json!({"status": "extracting", "fileId": "f2"}));
     }

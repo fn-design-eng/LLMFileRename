@@ -1,9 +1,9 @@
 import { useEffect, useState } from "react";
 import { api, errorMessage } from "../api";
-import type { CachedCatalog, ConnectionSettings, ModelCatalog, Provider } from "../types";
+import type { CachedCatalog, ConnectionSettings, Provider } from "../types";
 import { Dialog, type MessageSpec } from "./Dialog";
 import { Icon } from "./Icon";
-import { PROVIDER_LABELS } from "./ui";
+import { PROVIDER_LABELS, effortsFor } from "./ui";
 
 const PROVIDERS: Provider[] = ["claudeSubscription", "claudeBedrock", "chatGptSubscription"];
 const PROVIDER_HINT: Record<Provider, string> = {
@@ -11,7 +11,6 @@ const PROVIDER_HINT: Record<Provider, string> = {
   claudeBedrock: "AWS SSO プロファイルで Amazon Bedrock を使います。AWS の利用料金が発生します。",
   chatGptSubscription: "Codex CLI に ChatGPT アカウントでサインインしている必要があります（API キーでは使えません）。",
 };
-const DEFAULT_EFFORTS = ["low", "medium", "high", "xhigh", "max"];
 
 function NumRow(props: {
   id: string;
@@ -53,29 +52,39 @@ interface Props {
   onMessage: (m: MessageSpec) => void;
 }
 
+type PerProvider<T> = Record<Provider, T>;
+const NONE: PerProvider<null> = { claudeSubscription: null, claudeBedrock: null, chatGptSubscription: null };
+const OFF: PerProvider<boolean> = { claudeSubscription: false, claudeBedrock: false, chatGptSubscription: false };
+
 export default function SettingsDialog(props: Props) {
   const [settings, setSettings] = useState<ConnectionSettings>(props.settings);
   const [dirty, setDirty] = useState(false);
-  const [check, setCheck] = useState<{ ok: boolean; message: string } | null>(null);
-  const [checking, setChecking] = useState(false);
-  const [cached, setCached] = useState<CachedCatalog | null>(null);
-  const [loadingModels, setLoadingModels] = useState(false);
+  // 接続先ごとの状態。接続先を切り替えても消さず、新しい値が届いたときだけ差し替える（画面のちらつき防止）。
+  const [checks, setChecks] = useState<PerProvider<{ ok: boolean; message: string } | null>>(NONE);
+  const [checking, setChecking] = useState<PerProvider<boolean>>(OFF);
+  const [catalogs, setCatalogs] = useState<PerProvider<CachedCatalog | null>>(NONE);
+  const [loadingModels, setLoadingModels] = useState<PerProvider<boolean>>(OFF);
   const [saving, setSaving] = useState(false);
   const [status, setStatus] = useState<string | null>(null);
-  const catalog: ModelCatalog | null = cached?.catalog ?? null;
 
-  // 前回取得したモデル一覧を読み込む（接続先・Bedrock のプロファイル／リージョンが変わったら読み直す）。
+  // 保存済みのモデル一覧を読み込む。Bedrock はプロファイル／リージョンが変わったら（入力が落ち着いてから）読み直す。
+  const { profile, region } = settings.bedrock;
   useEffect(() => {
     let alive = true;
-    api
-      .cachedModels(settings)
-      .then((c) => alive && setCached(c))
-      .catch(() => alive && setCached(null));
+    const t = window.setTimeout(() => {
+      for (const p of PROVIDERS) {
+        api
+          .cachedModels({ ...settings, provider: p })
+          .then((c) => alive && setCatalogs((cur) => ({ ...cur, [p]: c })))
+          .catch(() => undefined);
+      }
+    }, 200);
     return () => {
       alive = false;
+      window.clearTimeout(t);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [settings.provider, settings.bedrock.profile, settings.bedrock.region]);
+  }, [profile, region]);
 
   const set = (patch: Partial<ConnectionSettings>) => {
     setSettings((s) => ({ ...s, ...patch }));
@@ -85,39 +94,43 @@ export default function SettingsDialog(props: Props) {
     setSettings((s) => ({ ...s, bedrock: { ...s.bedrock, ...patch } }));
     setDirty(true);
   };
+  const setDefault = (p: Provider, model: string | null, effort: string | null) => {
+    setSettings((s) => ({ ...s, defaults: { ...s.defaults, [p]: { model, effort } } }));
+    setDirty(true);
+  };
 
-  const doCheck = async () => {
-    setChecking(true);
-    setCheck(null);
+  const doCheck = async (p: Provider) => {
+    setChecking((c) => ({ ...c, [p]: true }));
     try {
-      const r = await api.checkConnection(settings);
-      setCheck(r);
-      if (!r.ok) props.onMessage({ kind: "error", title: "接続できません", text: r.message });
+      const r = await api.checkConnection({ ...settings, provider: p });
+      setChecks((c) => ({ ...c, [p]: r }));
+      if (!r.ok) props.onMessage({ kind: "error", title: "接続できません", text: `${PROVIDER_LABELS[p]}\n${r.message}` });
     } catch (e) {
       props.onMessage({ kind: "error", title: "ログインの確認", text: `ログイン確認に失敗しました。\n${errorMessage(e)}` });
     } finally {
-      setChecking(false);
+      setChecking((c) => ({ ...c, [p]: false }));
     }
   };
 
-  const doLoadModels = async () => {
-    setLoadingModels(true);
+  const doLoadModels = async (p: Provider) => {
+    setLoadingModels((c) => ({ ...c, [p]: true }));
     try {
-      const fetched = await api.loadModels(settings);
-      setCached(fetched);
-      setStatus(`モデル一覧を取得しました（${fetched.catalog.models.length} 件）。`);
-      if (settings.model && !fetched.catalog.models.some((m) => m.id === settings.model)) {
+      const fetched = await api.loadModels({ ...settings, provider: p });
+      setCatalogs((c) => ({ ...c, [p]: fetched }));
+      setStatus(`${PROVIDER_LABELS[p]}: モデル一覧を取得しました（${fetched.catalog.models.length} 件）。`);
+      const cur = settings.defaults[p];
+      if (cur.model && !fetched.catalog.models.some((m) => m.id === cur.model)) {
         props.onMessage({
           kind: "warn",
           title: "モデルが一覧にありません",
-          text: `前に選んでいたモデル「${settings.model}」は一覧に無くなったため、既定のモデルに戻しました。\n必要ならモデルを選び直して、OK か適用を押してください。`,
+          text: `前に選んでいたモデル「${cur.model}」は一覧に無くなったため、既定のモデルに戻しました。\n必要ならモデルを選び直して、OK か適用を押してください。`,
         });
-        set({ model: null, effort: null });
+        setDefault(p, null, null);
       }
     } catch (e) {
       props.onMessage({ kind: "error", title: "モデル一覧の取得", text: `モデル一覧を取得できませんでした。\n${errorMessage(e)}` });
     } finally {
-      setLoadingModels(false);
+      setLoadingModels((c) => ({ ...c, [p]: false }));
     }
   };
 
@@ -134,7 +147,9 @@ export default function SettingsDialog(props: Props) {
   const apply = async (): Promise<boolean> => {
     setSaving(true);
     try {
-      await props.onApply(settings);
+      // 「今回の実行で使う値」も、起動時の接続先の規定に合わせて保存する
+      const d = settings.defaults[settings.provider];
+      await props.onApply({ ...settings, model: d.model, effort: d.effort });
       setDirty(false);
       setStatus("接続設定を保存しました。");
       return true;
@@ -151,13 +166,11 @@ export default function SettingsDialog(props: Props) {
     if (!dirty || (await apply())) props.onClose();
   };
 
-  const selectedModel = catalog?.models.find((m) => m.id === settings.model);
-  const efforts = selectedModel ? selectedModel.efforts : DEFAULT_EFFORTS;
-
   return (
     <Dialog
       title="接続の設定"
-      width={620}
+      width={700}
+      height={700}
       onClose={props.onClose}
       onEnter={ok}
       footer={
@@ -176,120 +189,102 @@ export default function SettingsDialog(props: Props) {
       }
     >
       <div className="settings">
-        <fieldset className="group">
-          <legend>接続先</legend>
-          {PROVIDERS.map((p) => (
-            <div key={p} className="radio-block">
-              <label className="check">
-                <input
-                  type="radio"
-                  name="provider"
-                  checked={settings.provider === p}
-                  onChange={() => {
-                    set({ provider: p, model: null, effort: null });
-                    setCached(null);
-                    setCheck(null);
+        <div className="hint settings-intro">
+          起動時に使う接続先を選び、接続先ごとに「起動時に選ばれるモデルと推論強度（規定）」を決めます。
+        </div>
+        {PROVIDERS.map((p) => {
+          const cached = catalogs[p];
+          const catalog = cached?.catalog ?? null;
+          const d = settings.defaults[p];
+          const efforts = effortsFor(catalog, d.model);
+          return (
+            <fieldset className="group provider-group" key={p}>
+              <legend>
+                <label className="check">
+                  <input type="radio" name="provider" checked={settings.provider === p} onChange={() => set({ provider: p })} />
+                  {PROVIDER_LABELS[p]}（起動時の接続先）
+                </label>
+              </legend>
+              <div className="hint">{PROVIDER_HINT[p]}</div>
+              {p === "claudeBedrock" && (
+                <div className="form-grid bedrock-grid">
+                  <label htmlFor="b-profile">AWS プロファイル</label>
+                  <input id="b-profile" className="input" value={settings.bedrock.profile} onChange={(e) => setBedrock({ profile: e.target.value })} />
+                  <label htmlFor="b-region">リージョン</label>
+                  <input id="b-region" className="input" placeholder="ap-northeast-1" value={settings.bedrock.region} onChange={(e) => setBedrock({ region: e.target.value })} />
+                  <label htmlFor="b-models">利用できるモデル ID</label>
+                  <div>
+                    <textarea
+                      id="b-models"
+                      className="textarea mono"
+                      value={settings.bedrock.modelIds.join("\n")}
+                      onChange={(e) => setBedrock({ modelIds: e.target.value.split(/\r?\n/).map((x) => x.trim()).filter(Boolean) })}
+                    />
+                    <div className="hint">1 行に 1 つ。推論プロファイル ID や ARN も指定できます。</div>
+                  </div>
+                  <label htmlFor="b-small">補助モデル ID</label>
+                  <input id="b-small" className="input mono" value={settings.bedrock.smallFastModelId} onChange={(e) => setBedrock({ smallFastModelId: e.target.value })} />
+                </div>
+              )}
+              <div className="btn-row">
+                <button type="button" className="btn" onClick={() => void doCheck(p)} disabled={checking[p]}>
+                  {checking[p] ? "確認中…" : "ログインを確認"}
+                </button>
+                <button type="button" className="btn" onClick={() => void doLoadModels(p)} disabled={loadingModels[p]}>
+                  {loadingModels[p] ? "取得中…" : "モデル一覧を取得"}
+                </button>
+                <span className="inline-result" role="status">
+                  {checks[p]?.ok && (
+                    <>
+                      <Icon name="info" /> 接続できます
+                    </>
+                  )}
+                </span>
+              </div>
+              <div className="form-grid">
+                <label htmlFor={`s-model-${p}`}>規定のモデル</label>
+                <select
+                  id={`s-model-${p}`}
+                  className="select"
+                  value={d.model ?? ""}
+                  onChange={(e) => {
+                    const id = e.target.value || null;
+                    const m = catalog?.models.find((x) => x.id === id);
+                    const keep = d.effort && m && m.efforts.includes(d.effort);
+                    setDefault(p, id, keep ? d.effort : null);
                   }}
-                />
-                {PROVIDER_LABELS[p]}
-              </label>
-              <div className="hint indent">{PROVIDER_HINT[p]}</div>
-            </div>
-          ))}
-          <div className="btn-row">
-            <button type="button" className="btn" onClick={doCheck} disabled={checking}>
-              {checking ? "確認中…" : "ログインを確認"}
-            </button>
-            {check?.ok && (
-              <span className="inline-result" role="status">
-                <Icon name="info" /> 接続できます。{check.message}
-              </span>
-            )}
-          </div>
-        </fieldset>
-
-        {settings.provider === "claudeBedrock" && (
-          <fieldset className="group">
-            <legend>Amazon Bedrock</legend>
-            <div className="form-grid">
-              <label htmlFor="b-profile">AWS プロファイル</label>
-              <input id="b-profile" className="input" value={settings.bedrock.profile} onChange={(e) => setBedrock({ profile: e.target.value })} />
-              <label htmlFor="b-region">リージョン</label>
-              <input id="b-region" className="input" placeholder="ap-northeast-1" value={settings.bedrock.region} onChange={(e) => setBedrock({ region: e.target.value })} />
-              <label htmlFor="b-models">利用できるモデル ID</label>
-              <div>
-                <textarea
-                  id="b-models"
-                  className="textarea mono"
-                  value={settings.bedrock.modelIds.join("\n")}
-                  onChange={(e) => setBedrock({ modelIds: e.target.value.split(/\r?\n/).map((s) => s.trim()).filter(Boolean) })}
-                />
-                <div className="hint">1 行に 1 つ。推論プロファイル ID や ARN も指定できます。</div>
+                >
+                  <option value="">既定のモデル</option>
+                  {d.model && !catalog?.models.some((m) => m.id === d.model) && (
+                    <option value={d.model}>{catalog ? `${d.model}（一覧にありません）` : d.model}</option>
+                  )}
+                  {catalog?.models.map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {m.name}
+                    </option>
+                  ))}
+                </select>
+                <label htmlFor={`s-effort-${p}`}>規定の推論強度</label>
+                <select id={`s-effort-${p}`} className="select" value={d.effort ?? ""} onChange={(e) => setDefault(p, d.model, e.target.value || null)}>
+                  <option value="">モデルの既定</option>
+                  {d.effort && !efforts.includes(d.effort) && <option value={d.effort}>{d.effort}</option>}
+                  {efforts.map((x) => (
+                    <option key={x} value={x}>
+                      {x}
+                    </option>
+                  ))}
+                </select>
               </div>
-              <label htmlFor="b-small">補助モデル ID</label>
-              <div>
-                <input id="b-small" className="input mono" value={settings.bedrock.smallFastModelId} onChange={(e) => setBedrock({ smallFastModelId: e.target.value })} />
-                <div className="hint">タイトル生成などの補助処理に使うモデルです。</div>
+              <div className="hint slot">
+                {cached
+                  ? `モデル一覧の前回取得: ${new Date(cached.fetchedAt).toLocaleString("ja-JP")}`
+                  : "モデル一覧が未取得です。「モデル一覧を取得」を押すと、モデルと推論強度を選べます。"}
               </div>
-            </div>
-          </fieldset>
-        )}
+            </fieldset>
+          );
+        })}
 
-        <fieldset className="group">
-          <legend>モデルと推論強度</legend>
-          <div className="btn-row">
-            <button type="button" className="btn" onClick={doLoadModels} disabled={loadingModels}>
-              {loadingModels ? "取得中…" : "モデル一覧を取得"}
-            </button>
-            <span className="hint">
-              {cached
-                ? `前回取得: ${new Date(cached.fetchedAt).toLocaleString("ja-JP")}（モデルが増えたときだけ取り直してください）`
-                : "取得すると、モデルごとに選べる推論強度が表示されます。取得した一覧は保存され、次回も使えます。"}
-            </span>
-          </div>
-          <div className="form-grid">
-            <label htmlFor="s-model">モデル</label>
-            <div>
-              <select
-                id="s-model"
-                className="select"
-                value={settings.model ?? ""}
-                onChange={(e) => {
-                  const id = e.target.value || null;
-                  const m = catalog?.models.find((x) => x.id === id);
-                  const keepEffort = settings.effort && (!m || m.efforts.includes(settings.effort));
-                  set({ model: id, effort: keepEffort ? settings.effort : null });
-                }}
-              >
-                <option value="">既定のモデル</option>
-                {settings.model && !catalog?.models.some((m) => m.id === settings.model) && (
-                  <option value={settings.model}>{catalog ? `${settings.model}（一覧にありません）` : settings.model}</option>
-                )}
-                {catalog?.models.map((m) => (
-                  <option key={m.id} value={m.id}>
-                    {m.name}
-                  </option>
-                ))}
-              </select>
-              {selectedModel?.description && <div className="hint">{selectedModel.description}</div>}
-            </div>
-            <label htmlFor="s-effort">推論強度</label>
-            <div>
-              <select id="s-effort" className="select" value={settings.effort ?? ""} onChange={(e) => set({ effort: e.target.value || null })}>
-                <option value="">モデルの既定</option>
-                {settings.effort && !efforts.includes(settings.effort) && <option value={settings.effort}>{settings.effort}</option>}
-                {efforts.map((x) => (
-                  <option key={x} value={x}>
-                    {x}
-                  </option>
-                ))}
-              </select>
-              <div className="hint">強いほど時間がかかり、使用量も増えます。</div>
-            </div>
-          </div>
-        </fieldset>
-
-        <fieldset className="group">
+        <fieldset className="group provider-group">
           <legend>処理の制限</legend>
           <div className="form-grid">
             <NumRow id="s-timeout" label="1 ファイルの制限時間（秒）" min={10} max={1800} value={settings.timeoutSecs} onChange={(v) => set({ timeoutSecs: v })} />
