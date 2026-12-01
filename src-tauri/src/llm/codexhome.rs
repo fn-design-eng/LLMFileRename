@@ -75,6 +75,27 @@ pub(crate) fn prepare_test_home(dir: &Path) -> Result<PathBuf, String> {
     Ok(dir.to_path_buf())
 }
 
+/// `acquire` した専用フォルダー。手放すとき（途中で中止されて捨てられた場合も）に `release` する。
+pub(crate) struct Lease {
+    home: PathBuf,
+}
+
+impl Lease {
+    pub(crate) fn acquire() -> Result<Self, String> {
+        acquire().map(|home| Self { home })
+    }
+
+    pub(crate) fn home(&self) -> &Path {
+        &self.home
+    }
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        release();
+    }
+}
+
 /// 専用フォルダーの使用を終える。最後の 1 件が終わったら、更新された auth.json を通常側へ戻す。
 pub(crate) fn release() {
     let mut users = USERS.lock().unwrap_or_else(|e| e.into_inner());

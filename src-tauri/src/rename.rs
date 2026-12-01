@@ -89,6 +89,14 @@ pub fn rename_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
 /// 一覧に追加したファイルと、リネーム・取り消しのときのファイルが同じものかを確かめるのに使う。
 #[cfg(windows)]
 pub fn file_key(path: &Path) -> Option<String> {
+    // std は読み取り・書き込み・削除の共有を許して開くので、ほかのアプリが開いていても読める。
+    let file = fs::File::open(path).ok()?;
+    handle_key(&file)
+}
+
+/// 開いたファイルの実体を表す値。
+#[cfg(windows)]
+fn handle_key(file: &fs::File) -> Option<String> {
     use std::os::windows::io::AsRawHandle;
     #[repr(C)]
     #[derive(Default)]
@@ -108,8 +116,6 @@ pub fn file_key(path: &Path) -> Option<String> {
     extern "system" {
         fn GetFileInformationByHandle(file: *mut std::ffi::c_void, info: *mut ByHandleFileInformation) -> i32;
     }
-    // std は読み取り・書き込み・削除の共有を許して開くので、ほかのアプリが開いていても読める。
-    let file = fs::File::open(path).ok()?;
     let mut info = ByHandleFileInformation::default();
     // SAFETY: 有効なハンドルと、関数が書き込む大きさの構造体を渡す。
     let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } != 0;
@@ -121,12 +127,69 @@ pub fn file_key(_path: &Path) -> Option<String> {
     None
 }
 
-/// 記録した実体と、今そのパスにあるファイルが同じか（記録がない古い履歴は確かめない）。
-fn same_file(path: &Path, expected: Option<&str>) -> bool {
-    match expected {
-        None => true,
-        Some(expected) => file_key(path).as_deref() == Some(expected),
+/// 実体を照合したうえでの名前の変更の失敗。
+#[derive(Debug)]
+enum MoveError {
+    /// 記録した実体と、今そのパスにあるファイルが違う。
+    Replaced,
+    Io(std::io::Error),
+}
+
+/// `from` を開き、そのファイルが記録した実体（`expected`）と同じことを確かめてから、
+/// 同じハンドルのまま `to` に名前を変える（上書きしない）。確かめてから変えるまでの間に
+/// 別のファイルに置き換えられても、そのファイルの名前は変えない。
+/// `expected` が無い（記録がない古い履歴）場合は確かめずに変える。
+#[cfg(windows)]
+fn move_verified(from: &Path, to: &Path, expected: Option<&str>) -> Result<(), MoveError> {
+    use std::os::windows::{ffi::OsStrExt, fs::OpenOptionsExt, io::AsRawHandle};
+    let Some(expected) = expected else {
+        return rename_no_replace(from, to).map_err(MoveError::Io);
+    };
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn SetFileInformationByHandle(file: *mut std::ffi::c_void, class: i32, info: *const u8, size: u32) -> i32;
     }
+    const DELETE: u32 = 0x0001_0000;
+    const FILE_READ_ATTRIBUTES: u32 = 0x80;
+    const SHARE_ALL: u32 = 0x1 | 0x2 | 0x4; // 読み取り・書き込み・削除
+    const FILE_RENAME_INFO: i32 = 3;
+    let file = fs::OpenOptions::new()
+        .access_mode(DELETE | FILE_READ_ATTRIBUTES)
+        .share_mode(SHARE_ALL)
+        .open(from)
+        .map_err(MoveError::Io)?;
+    if handle_key(&file).as_deref() != Some(expected) {
+        return Err(MoveError::Replaced);
+    }
+    // FILE_RENAME_INFO: { ReplaceIfExists(4 バイト), RootDirectory(ポインター), FileNameLength(4), FileName[] }
+    let name: Vec<u16> = to.as_os_str().encode_wide().collect();
+    let name_offset = 2 * std::mem::size_of::<usize>() + 4;
+    let size = name_offset + (name.len() + 1) * 2;
+    let mut buffer = vec![0u64; size.div_ceil(8)];
+    // SAFETY: buffer は size バイト以上で 8 バイト境界。各項目を構造体の位置に書き込む。
+    unsafe {
+        let base = buffer.as_mut_ptr().cast::<u8>();
+        // ReplaceIfExists = 0（上書きしない）・RootDirectory = NULL は 0 のまま
+        base.add(2 * std::mem::size_of::<usize>()).cast::<u32>().write((name.len() * 2) as u32);
+        std::ptr::copy_nonoverlapping(name.as_ptr(), base.add(name_offset).cast::<u16>(), name.len());
+    }
+    // SAFETY: 有効なハンドルと、上で組み立てた FILE_RENAME_INFO を渡す。
+    let ok = unsafe {
+        SetFileInformationByHandle(file.as_raw_handle(), FILE_RENAME_INFO, buffer.as_ptr().cast(), size as u32)
+    } != 0;
+    if ok {
+        Ok(())
+    } else {
+        Err(MoveError::Io(std::io::Error::last_os_error()))
+    }
+}
+
+#[cfg(not(windows))]
+fn move_verified(from: &Path, to: &Path, expected: Option<&str>) -> Result<(), MoveError> {
+    if expected.is_some_and(|expected| file_key(from).as_deref() != Some(expected)) {
+        return Err(MoveError::Replaced);
+    }
+    rename_no_replace(from, to).map_err(MoveError::Io)
 }
 
 struct Staged {
@@ -141,11 +204,11 @@ fn temp_path(dir: &Path) -> PathBuf {
     dir.join(format!(".llmfr-{}.tmp", uuid::Uuid::new_v4().simple()))
 }
 
-/// 一時名から元の名前に戻す（上書きしない）。戻せなければ、一時名の場所を含めた説明を返す。
-fn restore(temp: &Path, original: &Path, error: String) -> String {
+/// 一時名から元の名前に戻す（上書きしない）。戻せなければ、一時名の場所を含めた説明と true を返す。
+fn restore(temp: &Path, original: &Path, error: String) -> (String, bool) {
     match rename_no_replace(temp, original) {
-        Ok(()) => error,
-        Err(_) => format!("{error}。ファイルは一時的な名前 {} のままです。", temp.display()),
+        Ok(()) => (error, false),
+        Err(_) => (format!("{error}。ファイルは一時的な名前 {} のままです。", temp.display()), true),
     }
 }
 
@@ -175,9 +238,10 @@ pub fn execute(requests: &[RenameRequest], preset_name: &str) -> (Option<RenameB
             outcomes.push(fail("元のファイルが見つかりません（移動・削除された可能性があります）。".into()));
             continue;
         }
-        if !same_file(&from, request.file_key.as_deref()) {
+        // 一覧に追加したときに実体を記録できなかったファイルは、同じものか確かめられないので変えない。
+        if cfg!(windows) && request.file_key.is_none() {
             outcomes.push(fail(
-                "一覧に追加したときとは別のファイルに置き換わっています。一覧に追加し直してください。".into(),
+                "一覧に追加したときにファイルの実体を確認できませんでした。一覧に追加し直してください。".into(),
             ));
             continue;
         }
@@ -186,7 +250,7 @@ pub fn execute(requests: &[RenameRequest], preset_name: &str) -> (Option<RenameB
             continue;
         };
         let temp = temp_path(dir);
-        match rename_no_replace(&from, &temp) {
+        match move_verified(&from, &temp, request.file_key.as_deref()) {
             Ok(()) => staged.push(Staged {
                 file_id: request.file_id.clone(),
                 from,
@@ -194,7 +258,10 @@ pub fn execute(requests: &[RenameRequest], preset_name: &str) -> (Option<RenameB
                 new_name: request.new_name.clone(),
                 file_key: request.file_key.clone(),
             }),
-            Err(error) => outcomes.push(fail(describe_io_error(&error))),
+            Err(MoveError::Replaced) => outcomes.push(fail(
+                "一覧に追加したときとは別のファイルに置き換わっています。一覧に追加し直してください。".into(),
+            )),
+            Err(MoveError::Io(error)) => outcomes.push(fail(describe_io_error(&error))),
         }
     }
 
@@ -228,7 +295,7 @@ pub fn execute(requests: &[RenameRequest], preset_name: &str) -> (Option<RenameB
                 });
             }
             Err(error) => {
-                let message = restore(&item.temp, &item.from, describe_io_error(&error));
+                let (message, _) = restore(&item.temp, &item.from, describe_io_error(&error));
                 outcomes.push(RenameOutcome {
                     file_id: item.file_id,
                     from: from_text,
@@ -249,8 +316,17 @@ pub fn execute(requests: &[RenameRequest], preset_name: &str) -> (Option<RenameB
     (batch, outcomes)
 }
 
-/// 一括処理を元に戻す。戻せたものと戻せなかったものを返す（`from` は戻す前のパス）。
-pub fn undo(batch: &RenameBatch) -> Vec<RenameOutcome> {
+/// 元に戻した結果。
+pub struct UndoReport {
+    /// 戻せたものと戻せなかったもの（`from` は戻す前のパス）。
+    pub outcomes: Vec<RenameOutcome>,
+    /// 戻せず、一時名のまま残ったもの（リネーム後のパス, 今の一時名のパス）。
+    /// 履歴の `to` を一時名に書き換えておけば、原因を解消してから再び戻せる。
+    pub moved: Vec<(String, String)>,
+}
+
+/// 一括処理を元に戻す。
+pub fn undo(batch: &RenameBatch) -> UndoReport {
     let outcome = |pair: &RenamedPair, error: Option<String>| RenameOutcome {
         file_id: String::new(),
         from: pair.to.clone(),
@@ -258,6 +334,7 @@ pub fn undo(batch: &RenameBatch) -> Vec<RenameOutcome> {
         error,
     };
     let mut outcomes = Vec::new();
+    let mut moved = Vec::new();
     // 1 段階目: 現在の名前 → 一時名。
     let mut staged = Vec::new();
     for pair in &batch.entries {
@@ -269,14 +346,13 @@ pub fn undo(batch: &RenameBatch) -> Vec<RenameOutcome> {
             ));
             continue;
         }
-        if !same_file(current, pair.file_key.as_deref()) {
-            outcomes.push(outcome(pair, Some("リネーム後の名前の場所に、別のファイルが置かれています。".into())));
-            continue;
-        }
         let temp = temp_path(current.parent().unwrap_or(Path::new(".")));
-        match rename_no_replace(current, &temp) {
+        match move_verified(current, &temp, pair.file_key.as_deref()) {
             Ok(()) => staged.push((pair, temp)),
-            Err(error) => outcomes.push(outcome(pair, Some(describe_io_error(&error)))),
+            Err(MoveError::Replaced) => {
+                outcomes.push(outcome(pair, Some("リネーム後の名前の場所に、別のファイルが置かれています。".into())))
+            }
+            Err(MoveError::Io(error)) => outcomes.push(outcome(pair, Some(describe_io_error(&error)))),
         }
     }
     // 2 段階目: 一時名 → 元の名前。元の名前が使われていれば戻さない（上書きしない）。
@@ -290,12 +366,16 @@ pub fn undo(batch: &RenameBatch) -> Vec<RenameOutcome> {
                 } else {
                     describe_io_error(&e)
                 };
-                Some(restore(&temp, Path::new(&pair.to), message))
+                let (message, stuck) = restore(&temp, Path::new(&pair.to), message);
+                if stuck {
+                    moved.push((pair.to.clone(), temp.to_string_lossy().into_owned()));
+                }
+                Some(message)
             }
         };
         outcomes.push(outcome(pair, error));
     }
-    outcomes
+    UndoReport { outcomes, moved }
 }
 
 fn describe_io_error(error: &std::io::Error) -> String {
@@ -329,11 +409,17 @@ pub fn push_history(path: &Path, batch: RenameBatch) -> Result<(), String> {
 }
 
 /// 元に戻せたもの（`restored` は戻す前のパス＝`RenamedPair::to`）を履歴から外す。
-/// すべて戻せたら取り消し済みにする。戻せなかったものは、あとで同じ履歴から再び戻せる。
-pub fn record_undo(path: &Path, id: &str, restored: &[String]) -> Result<(), String> {
+/// すべて戻せたら取り消し済みにする。戻せなかったものは、あとで同じ履歴から再び戻せる
+/// （一時名のまま残ったもの `moved` は、履歴の `to` を一時名に書き換える）。
+pub fn record_undo(path: &Path, id: &str, restored: &[String], moved: &[(String, String)]) -> Result<(), String> {
     let mut history = load_history(path);
     if let Some(batch) = history.iter_mut().find(|b| b.id == id) {
         batch.entries.retain(|pair| !restored.contains(&pair.to));
+        for pair in &mut batch.entries {
+            if let Some((_, temp)) = moved.iter().find(|(to, _)| *to == pair.to) {
+                pair.to = temp.clone();
+            }
+        }
         if batch.entries.is_empty() {
             batch.undone = true;
         }
@@ -376,7 +462,7 @@ mod tests {
         let batch = batch.unwrap();
         fs::remove_file(dir.path().join("c.txt")).unwrap();
         fs::write(dir.path().join("c.txt"), "置き換え").unwrap();
-        let undone = undo(&batch);
+        let undone = undo(&batch).outcomes;
         assert!(undone[0].error.is_some());
         assert_eq!(fs::read_to_string(dir.path().join("c.txt")).unwrap(), "置き換え");
     }
@@ -397,15 +483,57 @@ mod tests {
         let batch = batch.unwrap();
         push_history(&history, batch.clone()).unwrap();
         fs::write(d2.join("y.pdf"), "塞ぐ").unwrap();
-        let first = undo(&batch);
+        let first = undo(&batch).outcomes;
         let restored: Vec<String> = first.iter().filter(|o| o.error.is_none()).map(|o| o.from.clone()).collect();
         assert_eq!(restored.len(), 1);
-        record_undo(&history, &batch.id, &restored).unwrap();
+        record_undo(&history, &batch.id, &restored, &[]).unwrap();
         let left = load_history(&history).remove(0);
         assert!(!left.undone && left.entries.len() == 1);
         fs::remove_file(d2.join("y.pdf")).unwrap();
-        assert!(undo(&left).iter().all(|o| o.error.is_none()));
+        assert!(undo(&left).outcomes.iter().all(|o| o.error.is_none()));
         assert_eq!(fs::read_to_string(d2.join("y.pdf")).unwrap(), "2");
+    }
+
+    #[test]
+    fn undo_left_at_temporary_name_can_be_retried_from_history() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("a.txt"), "A").unwrap();
+        let (batch, _) = execute(&[request(dir.path(), "a.txt", "b.txt")], "テスト");
+        let batch = batch.unwrap();
+        let history = dir.path().join("history.json");
+        push_history(&history, batch.clone()).unwrap();
+        // 一時名のまま残った（元の名前もリネーム後の名前も塞がっていた）場合を、履歴の書き換えで再現する
+        let temp = temp_path(dir.path());
+        fs::rename(dir.path().join("b.txt"), &temp).unwrap();
+        let to = batch.entries[0].to.clone();
+        record_undo(&history, &batch.id, &[], &[(to, temp.to_string_lossy().into_owned())]).unwrap();
+        let left = load_history(&history).remove(0);
+        assert_eq!(Path::new(&left.entries[0].to), temp.as_path());
+        let report = undo(&left);
+        assert!(report.outcomes[0].error.is_none(), "{:?}", report.outcomes);
+        assert_eq!(fs::read_to_string(dir.path().join("a.txt")).unwrap(), "A");
+    }
+
+    #[test]
+    fn verified_move_renames_only_the_recorded_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b, c) = (dir.path().join("a.txt"), dir.path().join("b.txt"), dir.path().join("c.txt"));
+        fs::write(&a, "A").unwrap();
+        fs::write(&b, "B").unwrap();
+        let key = file_key(&a);
+        // 上書きしない
+        assert!(matches!(move_verified(&a, &b, key.as_deref()), Err(MoveError::Io(_))));
+        assert_eq!(fs::read_to_string(&b).unwrap(), "B");
+        // 別のファイルの名前は変えない
+        if cfg!(windows) {
+            assert!(matches!(move_verified(&b, &c, key.as_deref()), Err(MoveError::Replaced)));
+            assert!(b.is_file() && !c.exists());
+        }
+        // 記録した実体なら変える（日本語の名前も）
+        let japanese = dir.path().join("見積書.txt");
+        move_verified(&a, &japanese, key.as_deref()).unwrap();
+        assert_eq!(fs::read_to_string(&japanese).unwrap(), "A");
+        assert_eq!(file_key(&japanese), key);
     }
 
     #[test]
@@ -421,7 +549,7 @@ mod tests {
         assert_eq!(fs::read_to_string(dir.path().join("b.txt")).unwrap(), "A");
         assert_eq!(fs::read_to_string(dir.path().join("a.txt")).unwrap(), "B");
 
-        let undone = undo(&batch.unwrap());
+        let undone = undo(&batch.unwrap()).outcomes;
         assert!(undone.iter().all(|o| o.error.is_none()), "{undone:?}");
         assert_eq!(fs::read_to_string(dir.path().join("a.txt")).unwrap(), "A");
         assert_eq!(fs::read_to_string(dir.path().join("b.txt")).unwrap(), "B");
@@ -444,11 +572,11 @@ mod tests {
         let history_path = dir.path().join("history.json");
         push_history(&history_path, batch.clone().unwrap()).unwrap();
         let batch = batch.unwrap();
-        let undone = undo(&batch);
+        let undone = undo(&batch).outcomes;
         assert!(undone.iter().all(|o| o.error.is_none()), "{undone:?}");
         assert!(dir.path().join("x.pdf").is_file() && dir.path().join("y.pdf").is_file());
         let restored: Vec<String> = undone.iter().map(|o| o.from.clone()).collect();
-        record_undo(&history_path, &batch.id, &restored).unwrap();
+        record_undo(&history_path, &batch.id, &restored, &[]).unwrap();
         assert!(load_history(&history_path)[0].undone);
     }
 

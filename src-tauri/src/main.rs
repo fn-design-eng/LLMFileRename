@@ -58,6 +58,14 @@ struct ExecuteResult {
     history_error: Option<String>,
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct UndoResult {
+    outcomes: Vec<RenameOutcome>,
+    /// 履歴を更新できなかったときの説明（ファイルは戻っているので、結果は画面に反映する）。
+    history_error: Option<String>,
+}
+
 // ---------------------------------------------------------------------------
 // 設定・プリセット
 // ---------------------------------------------------------------------------
@@ -329,6 +337,7 @@ async fn worker(
             continue;
         }
         emit(&app, FileProgress::Extracting { file_id: file.id.clone() });
+        let options_ref = options;
         let options = extract::ExtractOptions {
             max_chars: options.max_chars,
             max_images: options.max_images,
@@ -346,6 +355,8 @@ async fn worker(
             emit(&app, FileProgress::Failed { file_id: file.id.clone(), message: "中止しました。".into() });
             continue;
         }
+        // 画像を見るツールの元。聞き直しでも同じものを使い、呼び出し回数をファイル単位で数える。
+        let visual = extract::visual_source(&file, options_ref).map(Arc::new);
         emit(&app, FileProgress::Waiting { file_id: file.id.clone() });
         if agent.is_none() {
             let started = tokio::select! {
@@ -363,7 +374,7 @@ async fn worker(
             }
         }
         let names = registry.lock().unwrap().folder_names(&file);
-        let first = ask_stem(agent.as_mut().expect("起動済み"), preset, &file, &content, &names, &cancel).await;
+        let first = ask_stem(agent.as_mut().expect("起動済み"), preset, &file, &content, &names, visual.clone(), &cancel).await;
         let (raw, stem) = match first {
             Ok(pair) => pair,
             Err(message) => {
@@ -382,7 +393,7 @@ async fn worker(
             // 同じフォルダのほかのファイルと重なった。使用済みと伝えて 1 回だけ聞き直す。
             let mut names = registry.lock().unwrap().folder_names(&file);
             names.rejected = Some(chosen.1.clone());
-            let retry = ask_stem(agent.as_mut().expect("起動済み"), preset, &file, &content, &names, &cancel).await;
+            let retry = ask_stem(agent.as_mut().expect("起動済み"), preset, &file, &content, &names, visual.clone(), &cancel).await;
             let mut resolved = false;
             match retry {
                 Ok((raw2, stem2)) => {
@@ -399,6 +410,11 @@ async fn worker(
                         old.shutdown().await;
                     }
                 }
+            }
+            // 聞き直しの間に中止された場合は、連番の命名案を作らずに中止で終える。
+            if !resolved && cancel.is_cancelled() {
+                emit(&app, FileProgress::Failed { file_id: file.id.clone(), message: "中止しました。".into() });
+                continue;
             }
             if !resolved {
                 // なお重なるので連番を付ける（聞き直しに失敗した場合は最初の命名案を使う）。
@@ -431,19 +447,24 @@ async fn ask_stem(
     file: &FileEntry,
     content: &ExtractedContent,
     names: &names::FolderNames,
+    visual: Option<Arc<extract::VisualSource>>,
     cancel: &CancellationToken,
 ) -> Result<(llm::RawProposal, String), String> {
     let input = llm::ProposalInput {
-        prompt: rules::build_prompt_with_names(preset, file, content, Some(names)),
+        prompt: rules::build_prompt_with_names(preset, file, content, Some(names), views_of(visual.as_deref())),
         images: content.images.clone(),
-        // 画像ファイルなら、LLM が一部を元の解像度で切り出して見られるようにする
-        region_source: (file.kind == FileKind::Image).then(|| PathBuf::from(&file.path)),
+        // 画像ファイル・PDF なら、LLM がページや一部を画像で見られるようにする
+        visual,
     };
     let raw = agent.propose(input, cancel).await?;
     match rules::sanitize_stem(&raw.name, preset, &file.extension) {
         Some(stem) => Ok((raw, stem)),
         None => Err(format!("LLM の命名案「{}」にファイル名として使える文字がありません。", raw.name)),
     }
+}
+
+fn views_of(visual: Option<&extract::VisualSource>) -> Option<rules::Views> {
+    visual.map(|v| if v.is_pdf() { rules::Views::Pdf } else { rules::Views::Image })
 }
 
 /// 選んだモデル・推論強度が使えなくなっている場合は、どのファイルでも同じ結果になるので、
@@ -472,13 +493,14 @@ async fn preview_prompt(
     match file {
         Some(file) => {
             let content = extract_file(&file, extract_options(&settings, &state)).await?;
+            let views = views_of(extract::visual_source(&file, &extract_options(&settings, &state)).as_ref());
             let names = {
                 let file = file.clone();
                 tauri::async_runtime::spawn_blocking(move || names::NameRegistry::new(std::slice::from_ref(&file), &[]).folder_names(&file))
                     .await
                     .map_err(|e| e.to_string())?
             };
-            Ok(rules::build_prompt_with_names(&preset, &file, &content, Some(&names)))
+            Ok(rules::build_prompt_with_names(&preset, &file, &content, Some(&names), views))
         }
         None => {
             let sample = FileEntry {
@@ -531,7 +553,7 @@ fn list_history(state: State<'_, AppState>) -> Vec<RenameBatch> {
 }
 
 #[tauri::command]
-async fn undo_batch(id: String, state: State<'_, AppState>) -> Result<Vec<RenameOutcome>, String> {
+async fn undo_batch(id: String, state: State<'_, AppState>) -> Result<UndoResult, String> {
     let path = state.store.history_path();
     let batch = rename::load_history(&path)
         .into_iter()
@@ -540,15 +562,36 @@ async fn undo_batch(id: String, state: State<'_, AppState>) -> Result<Vec<Rename
     if batch.undone {
         return Err("この処理は既に元に戻しています。".into());
     }
-    let outcomes = tauri::async_runtime::spawn_blocking(move || rename::undo(&batch))
+    let report = tauri::async_runtime::spawn_blocking(move || rename::undo(&batch))
         .await
         .map_err(|e| e.to_string())?;
     // 戻せたものだけ履歴から外す（戻せなかったものは、原因を解消してから再び戻せる）。
-    let restored: Vec<String> = outcomes.iter().filter(|o| o.error.is_none()).map(|o| o.from.clone()).collect();
-    if !restored.is_empty() {
-        rename::record_undo(&path, &id, &restored)?;
+    let restored: Vec<String> = report.outcomes.iter().filter(|o| o.error.is_none()).map(|o| o.from.clone()).collect();
+    let mut history_error = None;
+    if !restored.is_empty() || !report.moved.is_empty() {
+        // ファイルはもう戻っているので、履歴を更新できなくても結果は返す（画面に反映し、警告を出す）。
+        if let Err(e) = rename::record_undo(&path, &id, &restored, &report.moved) {
+            log_line(&format!("履歴の更新に失敗: {e}"));
+            history_error = Some(format!(
+                "元に戻しましたが、履歴を更新できませんでした（履歴には戻す前の状態が残っています）。\n{e}"
+            ));
+        }
     }
-    Ok(outcomes)
+    Ok(UndoResult { outcomes: report.outcomes, history_error })
+}
+
+/// 開くと実行される種類のファイル（プログラム・スクリプト・ショートカットなど）。
+/// 確認用に開く機能なので、これらは既定のアプリで開かない（「フォルダを開く」は使える）。
+fn runs_when_opened(path: &Path) -> bool {
+    const EXTENSIONS: &[&str] = &[
+        "exe", "com", "bat", "cmd", "ps1", "psm1", "psd1", "vbs", "vbe", "js", "jse", "wsf", "wsh", "wsc", "msc",
+        "msi", "msp", "mst", "scr", "pif", "cpl", "hta", "lnk", "url", "reg", "inf", "jar", "appref-ms",
+        "application", "appx", "msix", "appxbundle", "msixbundle", "scf", "settingcontent-ms", "library-ms",
+        "search-ms", "chm", "gadget", "xbap", "website", "diagcab", "py", "pyw", "sys", "dll", "ocx", "drv",
+    ];
+    path.extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .is_some_and(|e| EXTENSIONS.contains(&e.as_str()))
 }
 
 /// 一覧のファイルを既定のアプリで開く（`reveal` なら、エクスプローラーでそのファイルを選んだ状態で開く）。
@@ -559,6 +602,12 @@ fn open_path(path: String, reveal: bool, app: tauri::AppHandle) -> Result<(), St
     if !file.is_file() {
         return Err(format!("ファイルが見つかりません。
 {path}"));
+    }
+    if !reveal && runs_when_opened(file) {
+        return Err(format!(
+            "プログラム・スクリプト・ショートカットなど、開くと実行される種類のファイルは、安全のためこのアプリからは開きません。必要なら「フォルダを開く」で場所を開いてください。
+{path}"
+        ));
     }
     let result = if reveal {
         app.opener().reveal_item_in_dir(file)
@@ -612,6 +661,15 @@ fn main() {
 mod pipeline_tests {
     use super::*;
 
+    #[test]
+    fn executables_are_not_opened() {
+        assert!(runs_when_opened(Path::new(r"D:\x\setup.EXE")));
+        assert!(runs_when_opened(Path::new(r"D:\x\a.lnk")));
+        assert!(runs_when_opened(Path::new(r"D:\x\run.ps1")));
+        assert!(!runs_when_opened(Path::new(r"D:\x\a.pdf")));
+        assert!(!runs_when_opened(Path::new(r"D:\x\noext")));
+    }
+
     /// 実ファイルで「取り出し → 指示文 → LLM」を通す確認用。
     /// LLMFR_DEBUG_FILE にファイルのパス、LLMFR_PDFIUM_DLL に pdfium.dll を設定して実行する。
     #[tokio::test]
@@ -639,7 +697,9 @@ mod pipeline_tests {
         let index: usize = std::env::var("LLMFR_DEBUG_PRESET").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
         let preset = rules::builtin_presets().remove(index);
         let mut agent = llm::Agent::start(&settings).await.expect("start");
-        let input = llm::ProposalInput { prompt: rules::build_prompt(&preset, &file, &content), images: content.images.clone(), region_source: (file.kind == FileKind::Image).then(|| PathBuf::from(&file.path)) };
+        let visual = extract::visual_source(&file, &extract::ExtractOptions { max_chars: 0, max_images: 0, pdfium_dll: None }).map(Arc::new);
+        let prompt = rules::build_prompt_with_names(&preset, &file, &content, None, views_of(visual.as_deref()));
+        let input = llm::ProposalInput { prompt, images: content.images.clone(), visual };
         let result = agent.propose(input, &CancellationToken::new()).await;
         agent.shutdown().await;
         match result {

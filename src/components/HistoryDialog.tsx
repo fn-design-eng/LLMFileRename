@@ -43,8 +43,11 @@ export default function HistoryDialog(props: {
     const b = target;
     setTarget(null);
     try {
-      const outcomes = await api.undoBatch(b.id);
+      const { outcomes, historyError } = await api.undoBatch(b.id);
       props.onUndone(outcomes);
+      if (historyError) {
+        props.onMessage({ kind: "warn", title: "履歴の更新", text: historyError });
+      }
       const ng = outcomes.filter((o) => o.error);
       const text = `${outcomes.length - ng.length} 件を元に戻しました。`;
       if (ng.length === 0) {

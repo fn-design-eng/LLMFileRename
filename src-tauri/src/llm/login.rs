@@ -153,12 +153,13 @@ fn judge_claude(text: &str) -> ConnectionCheck {
 
 async fn check_codex() -> ConnectionCheck {
     // アプリ専用の CODEX_HOME（通常側のログイン情報を取り込んだもの）で状態を見る。
-    let home = match super::codexhome::acquire() {
-        Ok(home) => home,
+    // 確認の途中で中止されても（この処理ごと捨てられても）、Lease を手放すときに使用数を戻す。
+    let lease = match super::codexhome::Lease::acquire() {
+        Ok(lease) => lease,
         Err(message) => return ng(message),
     };
-    let result = run_cli("codex", &["login", "status"], CODEX_REMOVED_ENV, &[("CODEX_HOME", &home)]).await;
-    super::codexhome::release();
+    let result = run_cli("codex", &["login", "status"], CODEX_REMOVED_ENV, &[("CODEX_HOME", lease.home())]).await;
+    drop(lease);
     match result {
         Ok(output) => require_success(judge_codex(&output.text), output.success, "codex login status"),
         Err(error) => ng(format!("{error} Codex CLI がインストールされているか確認してください。")),

@@ -12,7 +12,7 @@ import {
   type Row,
   type Selection,
 } from "./rows";
-import type { ConnectionSettings, FileProgress, RenameOutcome, RulePreset } from "./types";
+import type { ConnectionSettings, FileEntry, FileProgress, RenameOutcome, RulePreset } from "./types";
 import type { MessageSpec } from "./components/Dialog";
 import { baseName } from "./components/ui";
 
@@ -25,6 +25,26 @@ interface Options {
   onStatus: (text: string | null) => void;
   onMessage: (m: MessageSpec) => void;
   onHistoryChanged: () => void;
+}
+
+/**
+ * 名前を変えた後のファイルの情報（拡張子・種類・実体など）を取り直す。
+ * 拡張子まで変えた場合に、一覧の種類が古いままにならないようにする。取れなければ空。
+ */
+async function freshEntries(paths: string[]): Promise<Map<string, FileEntry>> {
+  if (paths.length === 0) return new Map();
+  try {
+    const entries = await api.addPaths(paths, false);
+    return new Map(entries.map((e) => [e.path.toLowerCase(), e]));
+  } catch {
+    return new Map();
+  }
+}
+
+/** 取り直した情報で、行の id はそのままにファイルの情報を更新する。 */
+function withFresh(file: FileEntry, fresh: Map<string, FileEntry>): FileEntry {
+  const f = fresh.get(file.path.toLowerCase());
+  return f ? { ...f, id: file.id } : file;
 }
 
 /** 一覧の状態と操作（追加・命名案作成・編集・リネーム）をまとめたフック。 */
@@ -299,9 +319,10 @@ export function useFileList(opts: Options) {
   const allChecked = selectableCount > 0 && rows.filter(isSelectable).every((r) => r.checked);
 
   /** 履歴から元に戻した結果を一覧に反映する（戻したファイルは元の名前に戻し、命名案を作り直せる状態にする）。 */
-  const applyUndo = useCallback((outcomes: RenameOutcome[]) => {
+  const applyUndo = useCallback(async (outcomes: RenameOutcome[]) => {
     const back = new Map(outcomes.filter((x) => x.to).map((x) => [x.from.toLowerCase(), x.to as string]));
     if (back.size === 0) return;
+    const fresh = await freshEntries([...back.values()]);
     setRows((prev) =>
       prev.map((r) => {
         const to = back.get(r.file.path.toLowerCase());
@@ -309,7 +330,7 @@ export function useFileList(opts: Options) {
         const name = baseName(to);
         return {
           ...r,
-          file: { ...r.file, path: to, name },
+          file: withFresh({ ...r.file, path: to, name }, fresh),
           status: "idle",
           newName: "",
           proposal: undefined,
@@ -330,13 +351,15 @@ export function useFileList(opts: Options) {
         preset?.name ?? "",
       );
       const byId = new Map(res.outcomes.map((x) => [x.fileId, x]));
+      const fresh = await freshEntries(res.outcomes.flatMap((x) => (x.to ? [x.to] : [])));
       setRows((prev) =>
         prev.map((r) => {
           const out = byId.get(r.file.id);
           if (!out) return r;
           if (out.to) {
             const name = baseName(out.to);
-            return { ...r, file: { ...r.file, path: out.to, name }, status: "done", newName: name, checked: false, message: undefined };
+            const file = withFresh({ ...r.file, path: out.to, name }, fresh);
+            return { ...r, file, status: "done", newName: name, checked: false, message: undefined };
           }
           return { ...r, status: "error", message: out.error ?? "リネームに失敗しました", checked: true };
         }),

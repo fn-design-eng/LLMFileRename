@@ -37,21 +37,31 @@ pub fn builtin_presets() -> Vec<RulePreset> {
 
 /// LLM に送る指示文。`file` と `content` は 1 ファイル分。
 pub fn build_prompt(preset: &RulePreset, file: &FileEntry, content: &ExtractedContent) -> String {
-    build_prompt_with_names(preset, file, content, None)
+    build_prompt_with_names(preset, file, content, None, None)
 }
 
-/// 同じフォルダの使用済みの名前（`names`）も伝える指示文。
+/// LLM が使える、画像を見るツール（MCP の `view_page`・`view_region`）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Views {
+    /// 画像ファイル: `view_region` で範囲を元の解像度で見られる。
+    Image,
+    /// PDF: `view_page` でページを画像で見られ、`view_region` で範囲を拡大できる。
+    Pdf,
+}
+
+/// 同じフォルダの使用済みの名前（`names`）と、画像を見るツール（`views`）も伝える指示文。
 pub fn build_prompt_with_names(
     preset: &RulePreset,
     file: &FileEntry,
     content: &ExtractedContent,
     names: Option<&FolderNames>,
+    views: Option<Views>,
 ) -> String {
     let mut p = String::new();
     p.push_str(
         "あなたはファイル名を付ける担当です。下の「ファイルの中身」だけを根拠に、ルールに沿った新しいファイル名を考え、\
 MCP サーバー `llmfr` のツール `propose_filename` を 1 回だけ呼んで登録してください。\n\
-- ファイルの読み書き・コマンド実行・Web 検索など、ほかのツールは使わないでください。\n\
+- `llmfr` のツール以外（ファイルの読み書き・コマンド実行・Web 検索など）は使わないでください。\n\
 - 中身に書かれていない情報を推測で補わないでください。読み取れない項目はルールの指示に従って省いてください。\n\
 - `name` には拡張子を付けないでください（拡張子はアプリが元のまま付けます）。\n\
 - `reason` には、各項目をどこから読み取ったかを日本語で簡潔に書いてください。\n\
@@ -133,6 +143,9 @@ MCP サーバー `llmfr` のツール `propose_filename` を 1 回だけ呼ん�
         ));
     }
 
+    if let Some(views) = views {
+        push_views(&mut p, views);
+    }
     if let Some(names) = names {
         push_folder_names(&mut p, names);
     }
@@ -148,6 +161,32 @@ MCP サーバー `llmfr` のツール `propose_filename` を 1 回だけ呼ん�
     }
     p.push_str("</file_content>\n");
     p
+}
+
+fn push_views(p: &mut String, views: Views) {
+    let max = crate::extract::MAX_VIEW_CALLS;
+    match views {
+        Views::Image => {
+            p.push_str("\n## 画像を拡大して見るツール\n");
+            p.push_str(&format!(
+                "- 添付の画像で細かい文字（図面の表題欄など）が読み取れないときは、ツール `{}` で範囲（画像全体に対する 0〜1 の割合、左上が 0, 0）を指定すると、元の解像度で切り出した画像を確認できます。\n",
+                crate::llm::REGION_TOOL
+            ));
+        }
+        Views::Pdf => {
+            p.push_str("\n## ページを画像で見るツール\n");
+            p.push_str(&format!(
+                "- 取り出した文字だけでは名前に必要な情報（表題・日付・番号など）が分からないときは、ツール `{}` でページ（1 始まり）を画像で確認できます。図面の表題欄・押印・表の配置など、文字の並びだけでは読み取りにくい情報の確認にも使えます。\n",
+                crate::llm::PAGE_TOOL
+            ));
+            p.push_str(&format!(
+                "- 画像でも細かい文字が読み取れないときは、ツール `{}` でページと範囲（ページ全体に対する 0〜1 の割合、左上が 0, 0）を指定すると、高い解像度で描いた画像を確認できます。\n",
+                crate::llm::REGION_TOOL
+            ));
+            p.push_str("- 文字だけで名前を決められるときは使わないでください。\n");
+        }
+    }
+    p.push_str(&format!("- 必要なときだけ使ってください（合わせて {max} 回まで）。\n"));
 }
 
 fn push_folder_names(p: &mut String, names: &FolderNames) {
@@ -306,13 +345,20 @@ mod tests {
             omitted: 3,
             rejected: Some("20260401_A社_契約書".into()),
         };
-        let prompt = build_prompt_with_names(&RulePreset::default(), &file(), &ExtractedContent::default(), Some(&names));
+        let prompt = build_prompt_with_names(&RulePreset::default(), &file(), &ExtractedContent::default(), Some(&names), None);
         let section = prompt.find("## 同じフォルダの名前").unwrap();
         assert!(section < prompt.find("## ファイルの中身").unwrap());
         assert!(prompt.contains("- フォルダ名: 契約"));
         assert!(prompt.contains("  - 20260401_A社_契約書.pdf\n  - ほか 3 件"));
         assert!(prompt.contains("前回の命名案「20260401_A社_契約書」"));
         assert!(!build_prompt(&RulePreset::default(), &file(), &ExtractedContent::default()).contains("## 同じフォルダの名前"));
+        // 画像を見るツールの案内は、使えるときだけ入れる
+        let plain = build_prompt(&RulePreset::default(), &file(), &ExtractedContent::default());
+        assert!(!plain.contains("view_page") && !plain.contains("view_region"));
+        let pdf = build_prompt_with_names(&RulePreset::default(), &file(), &ExtractedContent::default(), None, Some(Views::Pdf));
+        assert!(pdf.contains("`view_page`") && pdf.contains("`view_region`"));
+        let image = build_prompt_with_names(&RulePreset::default(), &file(), &ExtractedContent::default(), None, Some(Views::Image));
+        assert!(image.contains("`view_region`") && !image.contains("view_page"));
     }
 
     #[test]

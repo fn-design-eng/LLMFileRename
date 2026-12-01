@@ -172,6 +172,9 @@ async function prompt(id, params) {
     assert.deepEqual(bash.outcome, { outcome: 'selected', optionId: 'reject' });
     const other = await askClient('session/request_permission', { sessionId: 'another-session', toolCall: { toolCallId: 't2', title: 'mcp__llmfr__propose_filename' }, options });
     assert.deepEqual(other.outcome, { outcome: 'selected', optionId: 'reject' });
+    // 実行系の呼び出しは、表示名が自分のツール名でも許可しない（LLM が表示名を決められるため）。
+    const spoof = await askClient('session/request_permission', { sessionId: state.sessionId, toolCall: { toolCallId: 't4', title: 'mcp__llmfr__propose_filename', kind: 'execute', rawInput: { command: 'mcp__llmfr__propose_filename' } }, options });
+    assert.deepEqual(spoof.outcome, { outcome: 'selected', optionId: 'reject' });
     if (mode === 'deniedonly') return send(id, { stopReason: 'end_turn' });
     // Codex 形式: 権限要求にツール名がなく、先行する tool_call 通知でだけ分かる。
     if (kind === 'codex') {

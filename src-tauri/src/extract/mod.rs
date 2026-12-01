@@ -6,11 +6,12 @@
 
 mod cad;
 mod image;
-
-pub use image::RegionSource;
 mod office;
 mod pdf;
 mod text;
+mod visual;
+
+pub use visual::{visual_source, VisualSource, MAX_VIEW_CALLS};
 
 use std::path::{Path, PathBuf};
 

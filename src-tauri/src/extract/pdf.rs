@@ -11,7 +11,8 @@ use image::{
     ExtendedColorType, ImageEncoder,
 };
 use pdfium_render::prelude::{
-    PdfDocumentMetadataTagType, PdfRenderConfig, PdfSecurityHandlerRevision, Pdfium, PdfiumLibraryBindings,
+    PdfDocument, PdfDocumentMetadataTagType, PdfMatrix, PdfPage, PdfRenderConfig, PdfSecurityHandlerRevision,
+    Pdfium, PdfiumLibraryBindings,
 };
 
 use super::{ExtractOptions, Raw, TextBuf};
@@ -22,6 +23,8 @@ const MAX_RENDER_EDGE: i32 = 1_568;
 const MAX_PAGES: usize = 300;
 /// これより文字が少ないページは「文字がない」とみなして画像にする。
 const MIN_TEXT_CHARS: usize = 20;
+/// 範囲を拡大して描くときの解像度の上限（dpi）。小さな範囲を無意味に拡大しすぎないため。
+const MAX_REGION_DPI: f32 = 600.0;
 
 struct PdfiumRuntime {
     dll_path: PathBuf,
@@ -51,7 +54,7 @@ fn with_pdfium<T>(dll: &Path, operation: impl FnOnce(&Pdfium) -> Result<T, Strin
 }
 
 /// 指定 → exe と同じフォルダ → 環境変数 LLMFR_PDFIUM_DLL の順で pdfium.dll を探す。
-fn locate_dll(options: &ExtractOptions) -> Result<PathBuf, String> {
+pub(crate) fn locate_dll(options: &ExtractOptions) -> Result<PathBuf, String> {
     let mut candidates: Vec<PathBuf> = Vec::new();
     if let Some(p) = &options.pdfium_dll {
         candidates.push(p.clone());
@@ -171,8 +174,115 @@ pub(crate) fn extract(path: &Path, options: &ExtractOptions) -> Result<Raw, Stri
     Ok(raw)
 }
 
-fn render_png(page: &pdfium_render::prelude::PdfPage<'_>) -> Result<Vec<u8>, String> {
+/// PDF を開いて `operation` を行う（LLM がツールでページ・範囲の画像を求めたとき用）。
+fn with_document<T>(
+    dll: &Path,
+    path: &Path,
+    operation: impl FnOnce(&PdfDocument<'_>) -> Result<T, String>,
+) -> Result<T, String> {
+    let bytes = fs::read(path).map_err(|e| format!("Could not read the PDF: {e}"))?;
+    with_pdfium(dll, |pdfium| {
+        let document = pdfium
+            .load_pdf_from_byte_slice(&bytes, None)
+            .map_err(|e| format!("Could not open the PDF: {e}"))?;
+        operation(&document)
+    })
+}
+
+/// 1 始まりのページ番号のページ。範囲外なら、使える範囲を伝えるエラー。
+fn page_at<'a>(document: &'a PdfDocument<'_>, number: u32) -> Result<(PdfPage<'a>, u32), String> {
+    let count = u32::from(document.pages().len());
+    if number == 0 || number > count {
+        return Err(format!("`page` must be between 1 and {count}."));
+    }
+    let page = document
+        .pages()
+        .get((number - 1) as u16)
+        .map_err(|e| format!("Could not read page {number}: {e}"))?;
+    Ok((page, count))
+}
+
+/// ページ全体を画像にする（長辺 `MAX_RENDER_EDGE`）。戻り値は PNG と説明。
+pub(crate) fn page_view(dll: &Path, path: &Path, number: u32) -> Result<(Vec<u8>, String), String> {
+    with_document(dll, path, |document| {
+        let (page, count) = page_at(document, number)?;
+        let png = render_png(&page)?;
+        let (w, h) = (page.width().value, page.height().value);
+        Ok((
+            png,
+            format!(
+                "Page {number} of {count} ({:.0} x {:.0} mm), shown with the long edge at most {MAX_RENDER_EDGE} px.",
+                w / 72.0 * 25.4,
+                h / 72.0 * 25.4
+            ),
+        ))
+    })
+}
+
+/// ページの一部（`x`・`y`・`width`・`height` はページに対する 0〜1 の割合、左上が 0, 0）を、
+/// 長辺 `MAX_RENDER_EDGE` になるまで拡大して描く（最大 `MAX_REGION_DPI`）。
+/// ページ全体を大きく描いてから切り抜くのではなく範囲だけを描くので、大きな図面でもメモリーを使わない。
+pub(crate) fn region_view(
+    dll: &Path,
+    path: &Path,
+    number: u32,
+    (x, y, width, height): (f64, f64, f64, f64),
+) -> Result<(Vec<u8>, String), String> {
+    with_document(dll, path, |document| {
+        let (page, _) = page_at(document, number)?;
+        let (pw, ph) = (page.width().value, page.height().value);
+        if !(pw > 0.0 && ph > 0.0) {
+            return Err("The page has no size.".into());
+        }
+        let left = (x as f32 * pw).min(pw - 1.0).max(0.0);
+        let top = (y as f32 * ph).min(ph - 1.0).max(0.0);
+        let right = ((x + width) as f32 * pw).min(pw);
+        let bottom = ((y + height) as f32 * ph).min(ph);
+        let (rw, rh) = ((right - left).max(1.0), (bottom - top).max(1.0));
+        let scale = (MAX_RENDER_EDGE as f32 / rw.max(rh)).min(MAX_REGION_DPI / 72.0);
+        let (bw, bh) = (((rw * scale).round() as i32).max(1), ((rh * scale).round() as i32).max(1));
+        // ページ（左上が原点・ポイント単位）→ 画像のピクセル: 拡大してから、範囲の左上を原点に移す。
+        let config = PdfRenderConfig::new()
+            .set_fixed_size(bw, bh)
+            .render_form_data(false)
+            .render_annotations(true)
+            .set_text_smoothing(true)
+            .apply_matrix(PdfMatrix::new(scale, 0.0, 0.0, scale, -left * scale, -top * scale))
+            .map_err(|e| e.to_string())?;
+        let image = page
+            .render_with_config(&config)
+            .map_err(|e| e.to_string())?
+            .as_image()
+            .into_rgb8();
+        let png = encode_png(&image)?;
+        Ok((
+            png,
+            format!(
+                "Page {number}, region x={:.3}..{:.3} y={:.3}..{:.3} of the page, rendered at {:.0} dpi ({bw} x {bh} px).",
+                left / pw,
+                (left + rw).min(pw) / pw,
+                top / ph,
+                (top + rh).min(ph) / ph,
+                scale * 72.0
+            ),
+        ))
+    })
+}
+
+fn encode_png(image: &image::RgbImage) -> Result<Vec<u8>, String> {
+    let (w, h) = image.dimensions();
+    let mut png = Vec::new();
+    PngEncoder::new_with_quality(&mut png, CompressionType::Fast, FilterType::Sub)
+        .write_image(image, w, h, ExtendedColorType::Rgb8)
+        .map_err(|e| format!("PNG を作成できませんでした: {e}"))?;
+    Ok(png)
+}
+
+fn render_png(page: &PdfPage<'_>) -> Result<Vec<u8>, String> {
+    // 長辺が MAX_RENDER_EDGE になるように描く（小さなページも拡大する。A4 で約 190 dpi）。
+    let long = page.width().value.max(page.height().value).max(1.0);
     let config = PdfRenderConfig::new()
+        .scale_page_by_factor(MAX_RENDER_EDGE as f32 / long)
         .set_maximum_width(MAX_RENDER_EDGE)
         .set_maximum_height(MAX_RENDER_EDGE)
         .render_form_data(true)
@@ -183,12 +293,7 @@ fn render_png(page: &pdfium_render::prelude::PdfPage<'_>) -> Result<Vec<u8>, Str
         .map_err(|e| e.to_string())?
         .as_image()
         .into_rgb8();
-    let (w, h) = image.dimensions();
-    let mut png = Vec::new();
-    PngEncoder::new_with_quality(&mut png, CompressionType::Fast, FilterType::Sub)
-        .write_image(&image, w, h, ExtendedColorType::Rgb8)
-        .map_err(|e| format!("PNG を作成できませんでした: {e}"))?;
-    Ok(png)
+    encode_png(&image)
 }
 
 #[cfg(test)]
@@ -254,5 +359,18 @@ mod tests {
         assert_eq!(out.image_count, 1);
         assert_eq!(&out.images[0][1..4], b"PNG");
         assert!(out.notes.iter().any(|n| n.contains("2ページ目")), "{:?}", out.notes);
+
+        // ページ全体の画像と、範囲を拡大した画像（文字は 1 ページ目の下から 100pt 付近＝上から半分あたり）
+        let dll = PathBuf::from(std::env::var_os("LLMFR_PDFIUM_DLL").unwrap());
+        let (png, text) = page_view(&dll, &path, 1).unwrap();
+        assert_eq!(image::load_from_memory(&png).unwrap().width(), MAX_RENDER_EDGE as u32, "{text}");
+        assert!(page_view(&dll, &path, 3).is_err());
+        let dark = |png: &[u8]| image::load_from_memory(png).unwrap().to_luma8().pixels().filter(|p| p.0[0] < 128).count();
+        let (top, _) = region_view(&dll, &path, 1, (0.0, 0.0, 1.0, 0.3)).unwrap();
+        let (middle, text) = region_view(&dll, &path, 1, (0.0, 0.35, 0.5, 0.2)).unwrap();
+        assert_eq!(dark(&top), 0, "上の余白に文字は無い");
+        assert!(dark(&middle) > 100, "{text}");
+        let size = image::load_from_memory(&middle).unwrap();
+        assert_eq!((size.width(), size.height()), (1250, 333), "150 x 40 pt を 600 dpi で描く: {text}");
     }
 }

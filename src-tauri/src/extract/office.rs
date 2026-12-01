@@ -197,6 +197,8 @@ pub(crate) fn extract_excel(path: &Path, options: &ExtractOptions) -> Result<Raw
 fn cell_text(data: &Data) -> String {
     match data {
         // as_datetime はブックの日付システム（1900 年／1904 年）を考慮して変換する。
+        // 範囲外の値（壊れたブックなど）は変換すると止まることがあるので、数値のまま出す。
+        Data::DateTime(dt) if dt.is_datetime() && !excel_date_in_range(dt.as_f64()) => dt.as_f64().to_string(),
         Data::DateTime(dt) if dt.is_datetime() => match dt.as_datetime() {
             Some(datetime) => datetime_text(datetime),
             None => excel_serial_to_text(dt.as_f64()),
@@ -215,12 +217,22 @@ fn datetime_text(datetime: chrono::NaiveDateTime) -> String {
     }
 }
 
+/// Excel で日付として扱える範囲のシリアル値か（1900-01-00 〜 9999-12-31。1904 年日付システムの分も含む）。
+fn excel_date_in_range(serial: f64) -> bool {
+    serial.is_finite() && (-1_462.0..2_958_466.0).contains(&serial)
+}
+
 /// Excel のシリアル値を `yyyy-MM-dd`（時刻があれば ` HH:mm`）にする。
 fn excel_serial_to_text(serial: f64) -> String {
-    let days = serial.floor();
-    let secs = ((serial - days) * 86_400.0).round() as i64;
+    if !excel_date_in_range(serial) {
+        return serial.to_string();
+    }
+    // 分単位に丸める（23:59:59.9 が 24:00 にならないよう、日付ごと繰り上げる）。
+    let minutes = (serial * 1_440.0).round() as i64;
+    let (days, minute) = (minutes.div_euclid(1_440), minutes.rem_euclid(1_440));
+    let secs = minute * 60;
     let base = chrono::NaiveDate::from_ymd_opt(1899, 12, 30).expect("固定の日付");
-    let Some(date) = base.checked_add_signed(chrono::Duration::days(days as i64)) else {
+    let Some(date) = chrono::TimeDelta::try_days(days).and_then(|d| base.checked_add_signed(d)) else {
         return serial.to_string();
     };
     if secs == 0 {
@@ -323,5 +335,10 @@ mod tests {
     fn excel_serial_dates() {
         assert_eq!(excel_serial_to_text(45292.0), "2024-01-01");
         assert_eq!(excel_serial_to_text(45292.5), "2024-01-01 12:00");
+        // 範囲外・非数でも止まらない
+        assert_eq!(excel_serial_to_text(1e300), 1e300f64.to_string());
+        assert_eq!(excel_serial_to_text(f64::NEG_INFINITY), "-inf");
+        assert_eq!(excel_serial_to_text(45292.99999), "2024-01-02");
+        assert_eq!(cell_text(&Data::DateTime(calamine::ExcelDateTime::new(-1e300, calamine::ExcelDateTimeType::DateTime, false))), (-1e300f64).to_string());
     }
 }

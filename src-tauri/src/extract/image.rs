@@ -25,6 +25,9 @@ pub fn extract(path: &Path, options: &ExtractOptions) -> Result<Raw, String> {
     }
     let (image, format) = open(path)?;
     let (width, height) = image.dimensions();
+    if width == 0 || height == 0 {
+        return Err("画像の大きさが 0 のため読み取れません。".into());
+    }
 
     let mut raw = Raw::default();
     if let Some(format) = &format {
@@ -36,17 +39,17 @@ pub fn extract(path: &Path, options: &ExtractOptions) -> Result<Raw, String> {
     }
     raw.images.push(encode_png(&fit(&image))?);
     if width.max(height) > MAX_EDGE {
-        raw.notes.push(format!(
-            "添付の画像は縮小しています（長辺 {MAX_EDGE} ピクセル）。図面の表題欄などの細かい文字が読み取れないときは、ツール `{}` で範囲を指定すると、元の解像度で切り出した画像を確認できます（必要なときだけ、{} 回まで）。",
-            crate::llm::REGION_TOOL,
-            crate::llm::MAX_REGION_CALLS
-        ));
+        raw.notes.push(format!("添付の画像は縮小しています（長辺 {MAX_EDGE} ピクセル）。"));
     }
     Ok(raw)
 }
 
+/// 大きな画像を同時にいくつも展開するとメモリーを使い過ぎるので、展開は 1 枚ずつ行う。
+static DECODE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// 画像を開く（形式は中身から判別）。戻り値の 2 つ目は形式名（例 `TIFF`）。
-fn open(path: &Path) -> Result<(DynamicImage, Option<String>), String> {
+pub(super) fn open(path: &Path) -> Result<(DynamicImage, Option<String>), String> {
+    let _one_at_a_time = DECODE.lock().unwrap_or_else(|e| e.into_inner());
     let mut reader = ImageReader::open(path)
         .map_err(|e| format!("画像を開けませんでした: {e}"))?
         .with_guessed_format()
@@ -59,49 +62,21 @@ fn open(path: &Path) -> Result<(DynamicImage, Option<String>), String> {
     Ok((image, format))
 }
 
-/// LLM が範囲を指定して、元の解像度の画像を切り出すための元画像（MCP の `view_region` 用）。
-/// 最初に切り出すときに読み込み、同じファイルの間は使い回す。
-pub struct RegionSource {
-    path: std::path::PathBuf,
-    image: std::sync::OnceLock<Result<DynamicImage, String>>,
-}
-
-/// 切り出した画像（PNG）と、その説明。
-pub struct Region {
-    pub png: Vec<u8>,
-    pub description: String,
-}
-
-impl RegionSource {
-    pub fn new(path: &Path) -> Self {
-        Self { path: path.to_path_buf(), image: std::sync::OnceLock::new() }
+/// 画像の一部（`x`・`y`・`width`・`height` は画像全体に対する 0〜1 の割合、左上が 0, 0）を
+/// 元の解像度で切り出す（長辺が `MAX_EDGE` を超えれば縮小）。戻り値は PNG と説明。
+pub(super) fn crop_view(image: &DynamicImage, (x, y, width, height): (f64, f64, f64, f64)) -> Result<(Vec<u8>, String), String> {
+    let (w, h) = image.dimensions();
+    if w == 0 || h == 0 {
+        return Err("The image has no pixels.".into());
     }
-
-    /// `x`・`y`・`width`・`height` は画像全体に対する 0〜1 の割合（左上が 0, 0）。
-    pub fn crop(&self, x: f64, y: f64, width: f64, height: f64) -> Result<Region, String> {
-        let ok = |v: f64| v.is_finite() && (0.0..=1.0).contains(&v);
-        if !(ok(x) && ok(y) && ok(width) && ok(height)) || width <= 0.0 || height <= 0.0 {
-            return Err("x, y, width, height must be numbers between 0 and 1 (fractions of the whole image; width and height > 0).".into());
-        }
-        let image = self.image.get_or_init(|| open(&self.path).map(|(image, _)| image)).as_ref().map_err(Clone::clone)?;
-        let (w, h) = image.dimensions();
-        let left = ((x * w as f64) as u32).min(w.saturating_sub(1));
-        let top = ((y * h as f64) as u32).min(h.saturating_sub(1));
-        let cw = ((width * w as f64).round() as u32).clamp(1, w - left);
-        let ch = ((height * h as f64).round() as u32).clamp(1, h - top);
-        let part = image.crop_imm(left, top, cw, ch);
-        let shown = fit(&part);
-        let png = encode_png(&shown)?;
-        let (sw, sh) = shown.dimensions();
-        Ok(Region {
-            png,
-            description: format!(
-                "Region x={left}..{} y={top}..{} of {w}x{h} pixels (shown at {sw}x{sh}).",
-                left + cw,
-                top + ch
-            ),
-        })
-    }
+    let left = ((x * w as f64) as u32).min(w - 1);
+    let top = ((y * h as f64) as u32).min(h - 1);
+    let cw = ((width * w as f64).round() as u32).clamp(1, w - left);
+    let ch = ((height * h as f64).round() as u32).clamp(1, h - top);
+    let shown = fit(&image.crop_imm(left, top, cw, ch));
+    let png = encode_png(&shown)?;
+    let (sw, sh) = shown.dimensions();
+    Ok((png, format!("Region x={left}..{} y={top}..{} of {w}x{h} pixels (shown at {sw}x{sh}).", left + cw, top + ch)))
 }
 
 /// 長辺が `MAX_EDGE` を超えれば縮小する。
@@ -155,17 +130,16 @@ mod tests {
         let whole = image::load_from_memory(&raw.images[0]).unwrap();
         assert_eq!(whole.dimensions().0, MAX_EDGE);
         assert!(raw.metadata.iter().any(|m| m.value == "TIFF"));
-        assert!(raw.notes.iter().any(|n| n.contains("view_region")));
+        assert!(raw.notes.iter().any(|n| n.contains("縮小")));
         assert!(extract(&path, &options(0)).is_err());
 
         // 右下 25% × 25% を切り出すと、元の解像度（1000 × 750）のまま返る
-        let source = RegionSource::new(&path);
-        let region = source.crop(0.75, 0.75, 0.25, 0.25).unwrap();
-        assert_eq!(image::load_from_memory(&region.png).unwrap().dimensions(), (1000, 750));
-        assert!(region.description.contains("x=3000..4000"));
-        // 範囲外はクリップし、不正な値はエラー
-        assert!(source.crop(0.9, 0.9, 0.5, 0.5).is_ok());
-        assert!(source.crop(-0.1, 0.0, 0.5, 0.5).is_err());
-        assert!(source.crop(0.0, 0.0, 0.0, 0.5).is_err());
+        let (image, _) = open(&path).unwrap();
+        let (png, text) = crop_view(&image, (0.75, 0.75, 0.25, 0.25)).unwrap();
+        assert_eq!(image::load_from_memory(&png).unwrap().dimensions(), (1000, 750));
+        assert!(text.contains("x=3000..4000"));
+        // 範囲外はクリップする。大きさ 0 の画像でも止まらない
+        assert!(crop_view(&image, (0.9, 0.9, 0.5, 0.5)).is_ok());
+        assert!(crop_view(&DynamicImage::new_luma8(0, 0), (0.0, 0.0, 1.0, 1.0)).is_err());
     }
 }
