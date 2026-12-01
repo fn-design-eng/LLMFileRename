@@ -114,8 +114,17 @@ fn ok(message: impl Into<String>) -> ConnectionCheck {
 async fn check_claude() -> ConnectionCheck {
     // アダプターに渡すのと同じ環境（API キー系なし）で状態を見る。
     match run_cli("claude", &["auth", "status"], CLAUDE_REMOVED_ENV, &[]).await {
-        Ok(output) => judge_claude(&output.text),
+        Ok(output) => require_success(judge_claude(&output.text), output.success, "claude auth status"),
         Err(error) => ng(format!("{error} Claude Code がインストールされているか確認してください。")),
+    }
+}
+
+/// 出力がサインイン済みに見えても、コマンドが失敗で終わっていれば通さない（サブスクの確認を確実にするため）。
+fn require_success(check: ConnectionCheck, success: bool, command: &str) -> ConnectionCheck {
+    if check.ok && !success {
+        ng(format!("`{command}` が失敗で終了したため、サブスクでサインインしているか確認できませんでした。ターミナルで `{command}` を実行して確認してください。"))
+    } else {
+        check
     }
 }
 
@@ -151,7 +160,7 @@ async fn check_codex() -> ConnectionCheck {
     let result = run_cli("codex", &["login", "status"], CODEX_REMOVED_ENV, &[("CODEX_HOME", &home)]).await;
     super::codexhome::release();
     match result {
-        Ok(output) => judge_codex(&output.text),
+        Ok(output) => require_success(judge_codex(&output.text), output.success, "codex login status"),
         Err(error) => ng(format!("{error} Codex CLI がインストールされているか確認してください。")),
     }
 }
@@ -229,6 +238,8 @@ mod tests {
     #[test]
     fn codex_requires_chatgpt_login() {
         assert!(judge_codex("Logged in using ChatGPT").ok);
+        assert!(!require_success(judge_codex("Logged in using ChatGPT"), false, "codex login status").ok);
+        assert!(require_success(judge_codex("Logged in using ChatGPT"), true, "codex login status").ok);
         assert!(!judge_codex("Logged in using an API key - sk-***").ok);
         assert!(!judge_codex("Not logged in").ok);
     }

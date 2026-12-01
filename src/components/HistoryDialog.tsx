@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { api, errorMessage } from "../api";
-import type { RenameBatch } from "../types";
+import type { RenameBatch, RenameOutcome } from "../types";
 import { Dialog, MessageBox, type MessageSpec } from "./Dialog";
 import { formatDateTime } from "./ui";
 
@@ -9,6 +9,8 @@ export default function HistoryDialog(props: {
   onClose: () => void;
   onMessage: (m: MessageSpec) => void;
   onStatus: (text: string) => void;
+  /** 元に戻した結果（一覧に反映する） */
+  onUndone: (outcomes: RenameOutcome[]) => void;
 }) {
   const [batches, setBatches] = useState<RenameBatch[]>([]);
   const [loading, setLoading] = useState(false);
@@ -42,13 +44,14 @@ export default function HistoryDialog(props: {
     setTarget(null);
     try {
       const outcomes = await api.undoBatch(b.id);
+      props.onUndone(outcomes);
       const ng = outcomes.filter((o) => o.error);
       const text = `${outcomes.length - ng.length} 件を元に戻しました。`;
       if (ng.length === 0) {
         setStatus(text);
         props.onStatus(text);
       } else {
-        setStatus(`${text}${ng.length} 件は失敗しました。`);
+        setStatus(`${text}${ng.length} 件は失敗しました（原因を解消してから、もう一度「元に戻す」を押せます）。`);
         props.onMessage({
           kind: "error",
           title: "元に戻せなかったファイル",

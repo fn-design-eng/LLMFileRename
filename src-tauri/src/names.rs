@@ -168,6 +168,7 @@ mod tests {
             kind: FileKind::Pdf,
             size: 0,
             modified: None,
+            file_key: None,
         }
     }
 
@@ -203,7 +204,7 @@ mod tests {
     fn reserved_proposals_and_length_limit() {
         let dir = tempfile::tempdir().unwrap();
         let a = entry(dir.path(), "a.pdf");
-        let reserved = RenameRequest { file_id: "x".into(), path: dir.path().join("x.pdf").to_string_lossy().into_owned(), new_name: "abcde.pdf".into() };
+        let reserved = RenameRequest { file_id: "x".into(), path: dir.path().join("x.pdf").to_string_lossy().into_owned(), new_name: "abcde.pdf".into(), file_key: None };
         let mut reg = NameRegistry::new(std::slice::from_ref(&a), &[reserved]);
         assert!(!reg.is_free(&a, "abcde.pdf"));
         let preset = RulePreset { max_length: 5, ..RulePreset::default() };

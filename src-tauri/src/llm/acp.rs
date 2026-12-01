@@ -24,7 +24,7 @@ use uuid::Uuid;
 use super::{
     codexhome,
     login::{hide_console, AWS_REMOVED_ENV, CLAUDE_REMOVED_ENV, CODEX_REMOVED_ENV},
-    mcp::{ProposalEndpoint, QUALIFIED_TOOL, SERVER_NAME, TOOL_NAME},
+    mcp::{ProposalEndpoint, QUALIFIED_REGION_TOOL, QUALIFIED_TOOL, REGION_TOOL, SERVER_NAME, TOOL_NAME},
     models::{find_option, option_value, option_values, split_model_id},
 };
 use crate::model::{ConnectionSettings, Provider};
@@ -324,7 +324,9 @@ impl Connection {
 
     fn trace(&self, direction: &str, text: &str) {
         if self.trace {
-            let shown: String = text.chars().take(600).collect();
+            // MCP の Bearer トークンを出さない
+            let masked = mask_bearer(text);
+            let shown: String = masked.chars().take(600).collect();
             eprintln!("[acp {direction}] {shown}");
         }
     }
@@ -432,14 +434,18 @@ impl Connection {
                 .await;
         }
         let same_session = self.session.as_deref().is_some_and(|session| params["sessionId"] == session);
-        let title = params["toolCall"]["title"]
+        // ツールの識別: 要求の rawInput（サーバー名・ツール名）→ 同じ呼び出しの tool_call 通知 → 表示名、の順に見る。
+        let raw = &params["toolCall"]["rawInput"];
+        let from_raw = match (raw["server"].as_str(), raw["tool"].as_str()) {
+            (Some(server), Some(tool)) => Some(format!("mcp.{server}.{tool}")),
+            _ => None,
+        };
+        let observed = params["toolCall"]["toolCallId"]
             .as_str()
-            .map(str::to_owned)
-            .or_else(|| {
-                let call_id = params["toolCall"]["toolCallId"].as_str()?;
-                self.observed.tool_titles.get(call_id).cloned()
-            })
-            .unwrap_or_default();
+            .and_then(|call_id| self.observed.tool_titles.get(call_id).cloned());
+        let shown_title = params["toolCall"]["title"].as_str().map(str::to_owned);
+        // 最初に分かったものだけで判定する（rawInput が別のツールを示していれば、表示名では許可しない）。
+        let title = from_raw.or(observed).or(shown_title).unwrap_or_default();
         let allowed = same_session && is_own_tool(&title);
         if !allowed {
             let shown: String =
@@ -486,7 +492,7 @@ impl Connection {
         let mut params = json!({"cwd": directory, "mcpServers": servers});
         if self.adapter == Adapter::Claude {
             let mut options = json!({
-                "tools": [], "allowedTools": [QUALIFIED_TOOL], "strictMcpConfig": true,
+                "tools": [], "allowedTools": [QUALIFIED_TOOL, QUALIFIED_REGION_TOOL], "strictMcpConfig": true,
                 "settingSources": [], "settings": {"disableAllHooks": true},
                 "allowDangerouslySkipPermissions": false, "persistSession": false,
                 "promptSuggestions": false, "maxTurns": 6
@@ -644,6 +650,10 @@ impl Connection {
                     return Err(format!("モデル「{model}」を適用できたか確認できませんでした。"));
                 }
                 applied.model = Some(model.to_owned());
+                // 強度は最初のモデルのものなので、別のモデルに変えたときは分からない（表示しない）。
+                if model != current_base {
+                    applied.effort = None;
+                }
             }
         }
         Ok(applied)
@@ -703,8 +713,32 @@ fn model_gone(model: &str) -> String {
 }
 
 /// 権限要求のツール名が、自分の MCP ツールか。
+/// トレース用: `Bearer <トークン>` のトークン部分を伏せる。
+fn mask_bearer(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find("Bearer ") {
+        let (head, tail) = rest.split_at(at + "Bearer ".len());
+        out.push_str(head);
+        out.push_str("***");
+        let end = tail.find(|c: char| !(c.is_ascii_alphanumeric() || c == '-')).unwrap_or(tail.len());
+        rest = &tail[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// 表示名の部分一致では判定しない（別の操作の説明に同じ語が含まれても許可しないように）。
+/// Claude は `mcp__llmfr__propose_filename`、Codex はツール呼び出しの rawInput から作る
+/// `mcp.llmfr.propose_filename`（と `llmfr.propose_filename`・`llmfr/propose_filename`）と完全に一致するときだけ許可する。
 fn is_own_tool(title: &str) -> bool {
-    title == QUALIFIED_TOOL || (title.contains(TOOL_NAME) && title.contains(SERVER_NAME))
+    title == QUALIFIED_TOOL
+        || title == QUALIFIED_REGION_TOOL
+        || [TOOL_NAME, REGION_TOOL].iter().any(|tool| {
+            title == format!("mcp.{SERVER_NAME}.{tool}")
+                || title == format!("{SERVER_NAME}.{tool}")
+                || title == format!("{SERVER_NAME}/{tool}")
+        })
 }
 
 /// Bedrock で使うモデル ID（設定の選択 → 登録の先頭）。
@@ -772,6 +806,21 @@ fn apply_env(command: &mut Command, settings: &ConnectionSettings, adapter: Adap
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn trace_masks_token_and_permission_is_exact() {
+        let text = r#"{"headers":[{"name":"Authorization","value":"Bearer 0f1e2d3c-aaaa-bbbb"}],"x":1}"#;
+        let masked = super::mask_bearer(text);
+        assert!(!masked.contains("0f1e2d3c"), "{masked}");
+        assert!(masked.contains(r#""value":"Bearer ***"}"#), "{masked}");
+        assert!(super::is_own_tool("mcp__llmfr__propose_filename"));
+        assert!(super::is_own_tool("mcp.llmfr.propose_filename"));
+        assert!(!super::is_own_tool("Run llmfr propose_filename then rm -rf"));
+        assert!(!super::is_own_tool("mcp__llmfr__propose_filename_and_more"));
+        assert!(super::is_own_tool("mcp__llmfr__view_region"));
+        assert!(super::is_own_tool("mcp.llmfr.view_region"));
+        assert!(!super::is_own_tool("mcp__other__view_region"));
+    }
+
     use super::*;
 
     #[test]

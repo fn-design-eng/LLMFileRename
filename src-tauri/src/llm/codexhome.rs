@@ -171,8 +171,24 @@ fn reconcile(normal: &Path, dedicated: &Path) -> Result<(), String> {
     }
 }
 
+/// 2 つのパスが同じフォルダーを指すか（大文字・小文字と末尾の区切りを無視。実在すれば実際の場所で比べる）。
+fn same_dir(a: &Path, b: &Path) -> bool {
+    let norm = |p: &Path| {
+        std::fs::canonicalize(p)
+            .unwrap_or_else(|_| p.to_path_buf())
+            .to_string_lossy()
+            .trim_end_matches(['\\', '/'])
+            .to_lowercase()
+    };
+    norm(a) == norm(b)
+}
+
 /// 使い始め: 食い違いを解消し、通常側の auth.json を専用側へコピーして config.toml を書く。
 pub(crate) fn sync_in(normal: &Path, dedicated: &Path) -> Result<(), String> {
+    // 専用フォルダーが通常の Codex と同じ場所だと、普段の設定（config.toml）を書き換えてしまう。
+    if same_dir(normal, dedicated) {
+        return Err("Codex 用フォルダーが通常の Codex のフォルダーと同じ場所です。普段の設定を書き換えないよう、処理を中止しました（LLMFR_CODEX_HOME_DIR を確認してください）。".into());
+    }
     check_store(normal)?;
     std::fs::create_dir_all(dedicated).map_err(|e| format!("Codex 用フォルダーを作成できません ({e})"))?;
     reconcile(normal, dedicated)?;
@@ -226,6 +242,14 @@ mod tests {
         let config = std::fs::read_to_string(ded.join("config.toml")).unwrap();
         assert!(config.contains("project_doc_max_bytes = 0"));
         assert!(!config.contains("mcp_servers"));
+    }
+
+    #[test]
+    fn refuses_when_dedicated_is_the_normal_home() {
+        let (_r, normal, _ded) = setup(&auth("chatgpt", "2026-01-01T00:00:00Z", "t1"));
+        let before = std::fs::read(normal.join("config.toml")).ok();
+        assert!(sync_in(&normal, &normal).is_err());
+        assert_eq!(std::fs::read(normal.join("config.toml")).ok(), before);
     }
 
     #[test]

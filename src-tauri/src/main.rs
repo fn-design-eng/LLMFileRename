@@ -54,6 +54,8 @@ struct Finished {
 struct ExecuteResult {
     batch: Option<RenameBatch>,
     outcomes: Vec<RenameOutcome>,
+    /// 履歴を保存できなかったときの説明。
+    history_error: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -169,6 +171,7 @@ fn collect(path: &Path, recursive: bool, top: bool, out: &mut Vec<FileEntry>) {
         extension,
         size: meta.len(),
         modified,
+        file_key: rename::file_key(path),
     });
 }
 
@@ -186,7 +189,7 @@ fn extract_options(settings: &ConnectionSettings, state: &AppState) -> extract::
 
 async fn extract_file(file: &FileEntry, options: extract::ExtractOptions) -> Result<ExtractedContent, String> {
     if file.kind == FileKind::Unsupported {
-        return Err("この形式の中身は読み取れません（対応形式: PDF・Word・Excel・PowerPoint・テキスト・DXF・DWG）。".into());
+        return Err("この形式の中身は読み取れません（対応形式: PDF・Word・Excel・PowerPoint・テキスト・DXF・DWG・画像）。".into());
     }
     let path = PathBuf::from(&file.path);
     let kind = file.kind;
@@ -338,9 +341,19 @@ async fn worker(
                 continue;
             }
         };
+        // 取り出しの間に中止された場合は、LLM を起動しない。
+        if cancel.is_cancelled() {
+            emit(&app, FileProgress::Failed { file_id: file.id.clone(), message: "中止しました。".into() });
+            continue;
+        }
         emit(&app, FileProgress::Waiting { file_id: file.id.clone() });
         if agent.is_none() {
-            match llm::Agent::start(settings).await {
+            let started = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => Err("中止しました。".to_owned()),
+                started = llm::Agent::start(settings) => started,
+            };
+            match started {
                 Ok(started) => agent = Some(started),
                 Err(message) => {
                     fail_rest_if_setting_error(&app, &queue, &message);
@@ -423,6 +436,8 @@ async fn ask_stem(
     let input = llm::ProposalInput {
         prompt: rules::build_prompt_with_names(preset, file, content, Some(names)),
         images: content.images.clone(),
+        // 画像ファイルなら、LLM が一部を元の解像度で切り出して見られるようにする
+        region_source: (file.kind == FileKind::Image).then(|| PathBuf::from(&file.path)),
     };
     let raw = agent.propose(input, cancel).await?;
     match rules::sanitize_stem(&raw.name, preset, &file.extension) {
@@ -474,6 +489,7 @@ async fn preview_prompt(
                 kind: FileKind::Pdf,
                 size: 0,
                 modified: Some(chrono::Local::now().to_rfc3339()),
+                file_key: None,
             };
             let content = ExtractedContent {
                 text: "（ここにファイルから取り出した本文が入ります）".into(),
@@ -499,10 +515,14 @@ async fn execute_renames(
         tauri::async_runtime::spawn_blocking(move || rename::execute(&requests, &preset_name))
             .await
             .map_err(|e| e.to_string())?;
-    if let Some(batch) = &batch {
-        rename::push_history(&history, batch.clone())?;
-    }
-    Ok(ExecuteResult { batch, outcomes })
+    // 名前はもう変わっているので、履歴を保存できなくても結果は返す（画面に反映し、警告を出す）。
+    let history_error = batch.as_ref().and_then(|batch| {
+        rename::push_history(&history, batch.clone()).err().map(|e| {
+            log_line(&format!("履歴の保存に失敗: {e}"));
+            format!("リネームは実行しましたが、履歴を保存できませんでした（この実行は履歴から元に戻せません）。\n{e}")
+        })
+    });
+    Ok(ExecuteResult { batch, outcomes, history_error })
 }
 
 #[tauri::command]
@@ -523,8 +543,10 @@ async fn undo_batch(id: String, state: State<'_, AppState>) -> Result<Vec<Rename
     let outcomes = tauri::async_runtime::spawn_blocking(move || rename::undo(&batch))
         .await
         .map_err(|e| e.to_string())?;
-    if outcomes.iter().any(|o| o.error.is_none()) {
-        rename::mark_undone(&path, &id)?;
+    // 戻せたものだけ履歴から外す（戻せなかったものは、原因を解消してから再び戻せる）。
+    let restored: Vec<String> = outcomes.iter().filter(|o| o.error.is_none()).map(|o| o.from.clone()).collect();
+    if !restored.is_empty() {
+        rename::record_undo(&path, &id, &restored)?;
     }
     Ok(outcomes)
 }
@@ -617,7 +639,7 @@ mod pipeline_tests {
         let index: usize = std::env::var("LLMFR_DEBUG_PRESET").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
         let preset = rules::builtin_presets().remove(index);
         let mut agent = llm::Agent::start(&settings).await.expect("start");
-        let input = llm::ProposalInput { prompt: rules::build_prompt(&preset, &file, &content), images: content.images.clone() };
+        let input = llm::ProposalInput { prompt: rules::build_prompt(&preset, &file, &content), images: content.images.clone(), region_source: (file.kind == FileKind::Image).then(|| PathBuf::from(&file.path)) };
         let result = agent.propose(input, &CancellationToken::new()).await;
         agent.shutdown().await;
         match result {

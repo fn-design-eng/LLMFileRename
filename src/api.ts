@@ -45,7 +45,7 @@ export const api = {
   previewPrompt: (file: FileEntry | null, preset: RulePreset) =>
     invoke<string>("preview_prompt", { file, preset }),
   executeRenames: (requests: RenameRequest[], presetName: string) =>
-    invoke<{ batch: RenameBatch | null; outcomes: RenameOutcome[] }>("execute_renames", {
+    invoke<{ batch: RenameBatch | null; outcomes: RenameOutcome[]; historyError: string | null }>("execute_renames", {
       requests,
       presetName,
     }),

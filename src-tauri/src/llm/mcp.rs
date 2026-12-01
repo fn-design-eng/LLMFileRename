@@ -1,4 +1,5 @@
-//! ループバックの MCP サーバー。LLM が命名案を登録する `propose_filename` ツールだけを公開する。
+//! ループバックの MCP サーバー。LLM が命名案を登録する `propose_filename` ツールと、
+//! 画像ファイルのときだけ、範囲を切り出して見る `view_region` ツールを公開する。
 //! 1 ファイルごとに専用のサーバー（ポートとトークンは毎回新規）を立てる。
 
 use std::sync::{Arc, Mutex};
@@ -21,6 +22,7 @@ use rmcp::{
     },
     ErrorData, ServerHandler,
 };
+use base64::Engine as _;
 use serde_json::{json, Value};
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
@@ -30,6 +32,11 @@ pub const SERVER_NAME: &str = "llmfr";
 pub const TOOL_NAME: &str = "propose_filename";
 /// Claude Code 系アダプターが権限要求に載せる、MCP ツールの完全名。
 pub const QUALIFIED_TOOL: &str = "mcp__llmfr__propose_filename";
+/// 画像の一部を元の解像度で切り出して返すツール（読み取りだけ。ファイルは変えない）。
+pub const REGION_TOOL: &str = "view_region";
+pub const QUALIFIED_REGION_TOOL: &str = "mcp__llmfr__view_region";
+/// 1 ファイルあたりの `view_region` の呼び出し回数の上限。
+pub const MAX_REGION_CALLS: u32 = 6;
 const MAX_NAME_CHARS: usize = 200;
 const MAX_REASON_CHARS: usize = 1000;
 
@@ -83,6 +90,9 @@ pub(crate) fn validate(arguments: &serde_json::Map<String, Value>) -> Result<Pro
 #[derive(Clone, Default)]
 struct ProposalServer {
     result: Arc<Mutex<Option<Proposed>>>,
+    /// 画像ファイルのときの元画像（`view_region` 用）。無ければツールを出さない。
+    region: Option<Arc<crate::extract::RegionSource>>,
+    region_calls: Arc<Mutex<u32>>,
 }
 
 impl ProposalServer {
@@ -95,6 +105,36 @@ impl ProposalServer {
                 *slot = Some(proposed);
                 Ok(())
             }
+        }
+    }
+}
+
+impl ProposalServer {
+    async fn view_region(&self, arguments: serde_json::Map<String, Value>) -> CallToolResult {
+        let Some(source) = self.region.clone() else {
+            return CallToolResult::error(vec![ContentBlock::text("Unknown tool.")]);
+        };
+        {
+            let Ok(mut calls) = self.region_calls.lock() else {
+                return CallToolResult::error(vec![ContentBlock::text("Unavailable.")]);
+            };
+            if *calls >= MAX_REGION_CALLS {
+                return CallToolResult::error(vec![ContentBlock::text(format!(
+                    "view_region can be used at most {MAX_REGION_CALLS} times. Decide the name now and call propose_filename."
+                ))]);
+            }
+            *calls += 1;
+        }
+        let number = |key: &str| arguments.get(key).and_then(Value::as_f64).unwrap_or(f64::NAN);
+        let (x, y, w, h) = (number("x"), number("y"), number("width"), number("height"));
+        // 大きな画像の読み込み・切り出しは時間がかかるので、別スレッドで行う。
+        match tokio::task::spawn_blocking(move || source.crop(x, y, w, h)).await {
+            Ok(Ok(region)) => CallToolResult::success(vec![
+                ContentBlock::text(region.description),
+                ContentBlock::image(base64::engine::general_purpose::STANDARD.encode(&region.png), "image/png"),
+            ]),
+            Ok(Err(error)) => CallToolResult::error(vec![ContentBlock::text(error)]),
+            Err(error) => CallToolResult::error(vec![ContentBlock::text(error.to_string())]),
         }
     }
 }
@@ -138,7 +178,26 @@ impl ServerHandler for ProposalServer {
             "Register the proposed file name for the current file. Call this exactly once.",
             Arc::new(schema.as_object().expect("object schema").clone()),
         );
-        Ok(ListToolsResult::with_all_items(vec![tool]))
+        let mut tools = vec![tool];
+        if self.region.is_some() {
+            let schema = json!({
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["x", "y", "width", "height"],
+                "properties": {
+                    "x": {"type": "number", "minimum": 0, "maximum": 1, "description": "Left edge, as a fraction of the whole image width (0 = left)."},
+                    "y": {"type": "number", "minimum": 0, "maximum": 1, "description": "Top edge, as a fraction of the whole image height (0 = top)."},
+                    "width": {"type": "number", "exclusiveMinimum": 0, "maximum": 1, "description": "Width as a fraction of the whole image width."},
+                    "height": {"type": "number", "exclusiveMinimum": 0, "maximum": 1, "description": "Height as a fraction of the whole image height."}
+                }
+            });
+            tools.push(Tool::new(
+                REGION_TOOL,
+                "Return a part of the attached image at its original resolution, to read small text such as a drawing title block. Coordinates are fractions (0 to 1) of the whole image, origin at the top-left. Use only when needed.",
+                Arc::new(schema.as_object().expect("object schema").clone()),
+            ));
+        }
+        Ok(ListToolsResult::with_all_items(tools))
     }
 
     async fn call_tool(
@@ -146,6 +205,9 @@ impl ServerHandler for ProposalServer {
         request: CallToolRequestParams,
         _: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
+        if request.name == REGION_TOOL {
+            return Ok(self.view_region(request.arguments.unwrap_or_default()).await.into());
+        }
         let outcome: Result<(), String> = if request.name == TOOL_NAME {
             let arguments = request.arguments.unwrap_or_default();
             validate(&arguments).and_then(|proposed| self.record(proposed).map_err(str::to_owned))
@@ -170,14 +232,18 @@ pub struct ProposalEndpoint {
 }
 
 impl ProposalEndpoint {
-    pub async fn start() -> Result<Self, String> {
+    /// `region` は画像ファイルのパス（`view_region` を出す）。それ以外のファイルは None。
+    pub async fn start(region: Option<&std::path::Path>) -> Result<Self, String> {
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
             .await
             .map_err(|error| format!("ローカル MCP サーバーを起動できませんでした ({error})"))?;
         let address = listener.local_addr().map_err(|error| error.to_string())?;
         let authorization = format!("Bearer {}", Uuid::new_v4());
         let expected = authorization.clone();
-        let server = ProposalServer::default();
+        let server = ProposalServer {
+            region: region.map(|path| Arc::new(crate::extract::RegionSource::new(path))),
+            ..ProposalServer::default()
+        };
         let handler = server.clone();
         let stop = CancellationToken::new();
         let service_stop = stop.clone();

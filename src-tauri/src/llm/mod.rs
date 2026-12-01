@@ -18,6 +18,7 @@ use tokio_util::sync::CancellationToken;
 use crate::model::{ConnectionCheck, ConnectionSettings, ModelCatalog, Provider};
 
 pub use acp::Launch;
+pub use mcp::{MAX_REGION_CALLS, REGION_TOOL};
 use acp::{Adapter, Applied, Connection, CANCELLED};
 use mcp::ProposalEndpoint;
 
@@ -25,6 +26,8 @@ use mcp::ProposalEndpoint;
 pub struct ProposalInput {
     pub prompt: String,
     pub images: Vec<Vec<u8>>,
+    /// 画像ファイルのパス。あれば LLM が MCP の `view_region` で一部を切り出して見られる。
+    pub region_source: Option<std::path::PathBuf>,
 }
 
 #[derive(Clone, Debug)]
@@ -112,7 +115,7 @@ impl Agent {
     /// `propose_filename` が呼ばれるのを待つ。
     pub async fn propose(&mut self, input: ProposalInput, cancel: &CancellationToken) -> Result<RawProposal, String> {
         let limit = Duration::from_secs(self.settings.timeout_secs.max(1));
-        let endpoint = ProposalEndpoint::start().await?;
+        let endpoint = ProposalEndpoint::start(input.region_source.as_deref()).await?;
         let outcome = tokio::select! {
             biased;
             _ = cancel.cancelled() => Outcome::Cancelled,

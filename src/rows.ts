@@ -60,6 +60,7 @@ export const KIND_LABEL: Record<string, string> = {
   text: "テキスト",
   dxf: "DXF",
   dwg: "DWG",
+  image: "画像",
   unsupported: "対応外",
 };
 
