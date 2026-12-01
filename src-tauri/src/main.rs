@@ -3,6 +3,7 @@
 mod extract;
 mod llm;
 mod model;
+mod names;
 mod rename;
 mod rules;
 mod settings;
@@ -206,6 +207,8 @@ async fn extract_file(file: &FileEntry, options: extract::ExtractOptions) -> Res
 #[tauri::command]
 fn start_proposals(
     files: Vec<FileEntry>,
+    // 今回は作り直さない行の命名案（同じフォルダで重ならないよう使用済みにする）
+    reserved: Vec<RenameRequest>,
     preset: RulePreset,
     settings: ConnectionSettings,
     app: AppHandle,
@@ -222,7 +225,7 @@ fn start_proposals(
     };
     let options = extract_options(&settings, &state);
     tauri::async_runtime::spawn(async move {
-        run_proposals(app.clone(), files, preset, settings, options, cancel.clone()).await;
+        run_proposals(app.clone(), files, reserved, preset, settings, options, cancel.clone()).await;
         let state = app.state::<AppState>();
         *state.running.lock().unwrap() = None;
         let _ = app.emit(FINISHED_EVENT, Finished { cancelled: cancel.is_cancelled() });
@@ -261,6 +264,7 @@ fn log_line(text: &str) {
 async fn run_proposals(
     app: AppHandle,
     files: Vec<FileEntry>,
+    reserved: Vec<RenameRequest>,
     preset: RulePreset,
     settings: ConnectionSettings,
     options: extract::ExtractOptions,
@@ -274,22 +278,30 @@ async fn run_proposals(
         return;
     }
     let workers = settings.concurrency.clamp(1, 8).min(files.len().max(1));
+    let registry = {
+        let files = files.clone();
+        tauri::async_runtime::spawn_blocking(move || names::NameRegistry::new(&files, &reserved))
+            .await
+            .unwrap_or_default()
+    };
+    let registry = Arc::new(Mutex::new(registry));
     let queue = Arc::new(Mutex::new(VecDeque::from(files)));
     let options = Arc::new(options);
     let preset = Arc::new(preset);
     let settings = Arc::new(settings);
     let mut handles = Vec::new();
     for _ in 0..workers {
-        let (app, queue, options, preset, settings, cancel) = (
+        let (app, queue, registry, options, preset, settings, cancel) = (
             app.clone(),
             queue.clone(),
+            registry.clone(),
             options.clone(),
             preset.clone(),
             settings.clone(),
             cancel.clone(),
         );
         handles.push(tauri::async_runtime::spawn(async move {
-            worker(app, queue, &options, &preset, &settings, cancel).await;
+            worker(app, queue, registry, &options, &preset, &settings, cancel).await;
         }));
     }
     for handle in handles {
@@ -300,6 +312,7 @@ async fn run_proposals(
 async fn worker(
     app: AppHandle,
     queue: Arc<Mutex<VecDeque<FileEntry>>>,
+    registry: Arc<Mutex<names::NameRegistry>>,
     options: &extract::ExtractOptions,
     preset: &RulePreset,
     settings: &ConnectionSettings,
@@ -336,33 +349,10 @@ async fn worker(
                 }
             }
         }
-        let input = llm::ProposalInput {
-            prompt: rules::build_prompt(preset, &file, &content),
-            images: content.images.clone(),
-        };
-        let result = agent.as_mut().expect("起動済み").propose(input, &cancel).await;
-        match result {
-            Ok(raw) => match rules::sanitize_stem(&raw.name, preset, &file.extension) {
-                Some(stem) => {
-                    let proposal = Proposal {
-                        file_id: file.id.clone(),
-                        new_name: rules::with_extension(&stem, &file.extension),
-                        stem,
-                        reason: raw.reason,
-                        confidence: raw.confidence.clamp(0.0, 1.0),
-                        model: raw.model.or_else(|| settings.model.clone()),
-                        effort: raw.effort.or_else(|| settings.effort.clone()),
-                    };
-                    emit(&app, FileProgress::Proposed { file_id: file.id.clone(), proposal, content });
-                }
-                None => emit(
-                    &app,
-                    FileProgress::Failed {
-                        file_id: file.id.clone(),
-                        message: format!("LLM の命名案「{}」にファイル名として使える文字がありません。", raw.name),
-                    },
-                ),
-            },
+        let names = registry.lock().unwrap().folder_names(&file);
+        let first = ask_stem(agent.as_mut().expect("起動済み"), preset, &file, &content, &names, &cancel).await;
+        let (raw, stem) = match first {
+            Ok(pair) => pair,
             Err(message) => {
                 fail_rest_if_setting_error(&app, &queue, &message);
                 emit(&app, FileProgress::Failed { file_id: file.id.clone(), message });
@@ -370,11 +360,74 @@ async fn worker(
                 if let Some(old) = agent.take() {
                     old.shutdown().await;
                 }
+                continue;
+            }
+        };
+        let mut chosen = (raw, stem);
+        let claimed = registry.lock().unwrap().claim(&file, &rules::with_extension(&chosen.1, &file.extension));
+        if !claimed {
+            // 同じフォルダのほかのファイルと重なった。使用済みと伝えて 1 回だけ聞き直す。
+            let mut names = registry.lock().unwrap().folder_names(&file);
+            names.rejected = Some(chosen.1.clone());
+            let retry = ask_stem(agent.as_mut().expect("起動済み"), preset, &file, &content, &names, &cancel).await;
+            let mut resolved = false;
+            match retry {
+                Ok((raw2, stem2)) => {
+                    if registry.lock().unwrap().claim(&file, &rules::with_extension(&stem2, &file.extension)) {
+                        chosen = (raw2, stem2);
+                        chosen.0.reason = format!("{}（同じフォルダに同じ名前があったため、聞き直した命名案です）", chosen.0.reason);
+                        resolved = true;
+                    } else {
+                        chosen = (raw2, stem2);
+                    }
+                }
+                Err(_) => {
+                    if let Some(old) = agent.take() {
+                        old.shutdown().await;
+                    }
+                }
+            }
+            if !resolved {
+                // なお重なるので連番を付ける（聞き直しに失敗した場合は最初の命名案を使う）。
+                let numbered = registry.lock().unwrap().claim_numbered(&file, &chosen.1, preset);
+                chosen.0.reason = format!("{}（同じフォルダに同じ名前があるため、連番を付けました）", chosen.0.reason);
+                chosen.1 = numbered;
             }
         }
+        let (raw, stem) = chosen;
+        let proposal = Proposal {
+            file_id: file.id.clone(),
+            new_name: rules::with_extension(&stem, &file.extension),
+            stem,
+            reason: raw.reason,
+            confidence: raw.confidence.clamp(0.0, 1.0),
+            model: raw.model.or_else(|| settings.model.clone()),
+            effort: raw.effort.or_else(|| settings.effort.clone()),
+        };
+        emit(&app, FileProgress::Proposed { file_id: file.id.clone(), proposal, content });
     }
     if let Some(agent) = agent {
         agent.shutdown().await;
+    }
+}
+
+/// LLM に命名案を 1 つ作らせ、ファイル名として使える形（拡張子なし）に整える。
+async fn ask_stem(
+    agent: &mut llm::Agent,
+    preset: &RulePreset,
+    file: &FileEntry,
+    content: &ExtractedContent,
+    names: &names::FolderNames,
+    cancel: &CancellationToken,
+) -> Result<(llm::RawProposal, String), String> {
+    let input = llm::ProposalInput {
+        prompt: rules::build_prompt_with_names(preset, file, content, Some(names)),
+        images: content.images.clone(),
+    };
+    let raw = agent.propose(input, cancel).await?;
+    match rules::sanitize_stem(&raw.name, preset, &file.extension) {
+        Some(stem) => Ok((raw, stem)),
+        None => Err(format!("LLM の命名案「{}」にファイル名として使える文字がありません。", raw.name)),
     }
 }
 
@@ -404,7 +457,13 @@ async fn preview_prompt(
     match file {
         Some(file) => {
             let content = extract_file(&file, extract_options(&settings, &state)).await?;
-            Ok(rules::build_prompt(&preset, &file, &content))
+            let names = {
+                let file = file.clone();
+                tauri::async_runtime::spawn_blocking(move || names::NameRegistry::new(std::slice::from_ref(&file), &[]).folder_names(&file))
+                    .await
+                    .map_err(|e| e.to_string())?
+            };
+            Ok(rules::build_prompt_with_names(&preset, &file, &content, Some(&names)))
         }
         None => {
             let sample = FileEntry {
