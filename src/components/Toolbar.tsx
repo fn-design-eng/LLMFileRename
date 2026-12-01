@@ -1,4 +1,5 @@
-import type { RulePreset } from "../types";
+import type { ModelCatalog, RulePreset } from "../types";
+import { effortsFor } from "./ui";
 import { Icon, type IconName } from "./Icon";
 
 export interface ToolAction {
@@ -17,7 +18,15 @@ export default function Toolbar(props: {
   presetId: string;
   presetDisabled: boolean;
   onPreset: (id: string) => void;
+  /** 現在の接続先の保存済みモデル一覧（未取得なら null） */
+  catalog: ModelCatalog | null;
+  model: string | null;
+  effort: string | null;
+  onModel: (id: string | null) => void;
+  onEffort: (e: string | null) => void;
+  onOpenSettings: () => void;
 }) {
+  const efforts = effortsFor(props.catalog, props.model);
   return (
     <div className="toolbar" role="toolbar" aria-label="ツールバー">
       {props.actions.map((a, i) =>
@@ -40,21 +49,71 @@ export default function Toolbar(props: {
           </button>
         ),
       )}
-      <div className="tb-combo">
-        <label htmlFor="tb-preset">ルール:</label>
-        <select
-          id="tb-preset"
-          className="select"
-          value={props.presetId}
-          disabled={props.presetDisabled}
-          onChange={(e) => props.onPreset(e.target.value)}
-        >
-          {props.presets.map((p) => (
-            <option key={p.id} value={p.id}>
-              {p.name}
-            </option>
-          ))}
-        </select>
+      <div className="tb-combos">
+        <div className="tb-combo tb-model">
+          <label htmlFor="tb-model">モデル:</label>
+          <select
+            id="tb-model"
+            className="select"
+            value={props.model ?? ""}
+            disabled={props.presetDisabled || !props.catalog}
+            onChange={(e) => props.onModel(e.target.value || null)}
+          >
+            {!props.catalog ? (
+              <option value="">（モデル一覧を取得してください）</option>
+            ) : (
+              <>
+                <option value="">既定のモデル</option>
+                {props.model && !props.catalog.models.some((m) => m.id === props.model) && (
+                  <option value={props.model}>{props.model}</option>
+                )}
+                {props.catalog.models.map((m) => (
+                  <option key={m.id} value={m.id}>
+                    {m.name}
+                  </option>
+                ))}
+              </>
+            )}
+          </select>
+          <button
+            type="button"
+            className="tb-fetch"
+            title={props.catalog ? "接続の設定を開く" : "接続の設定を開いてモデル一覧を取得する"}
+            aria-label="接続の設定を開く"
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={props.onOpenSettings}
+          >
+            …
+          </button>
+        </div>
+        <div className="tb-combo tb-effort">
+          <label htmlFor="tb-effort">強度:</label>
+          <select
+            id="tb-effort"
+            className="select"
+            value={props.effort ?? ""}
+            disabled={props.presetDisabled}
+            onChange={(e) => props.onEffort(e.target.value || null)}
+          >
+            <option value="">既定</option>
+            {props.effort && !efforts.includes(props.effort) && <option value={props.effort}>{props.effort}</option>}
+            {efforts.map((x) => (
+              <option key={x} value={x}>
+                {x}
+              </option>
+            ))}
+          </select>
+        </div>
+        <div className="tb-combo tb-rule">
+          <label htmlFor="tb-preset">ルール:</label>
+          <select id="tb-preset" className="select" value={props.presetId} disabled={props.presetDisabled} onChange={(e) => props.onPreset(e.target.value)}>
+            {props.presets.map((p) => (
+              <option key={p.id} value={p.id}>
+                {p.name}
+              </option>
+            ))}
+          </select>
+        </div>
       </div>
     </div>
   );

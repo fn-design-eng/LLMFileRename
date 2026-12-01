@@ -16,8 +16,8 @@
   --title-b: #a6caf0;
   --error: #b00000;
   --warn: #8a5a00;
-  --font: "Meiryo UI", "MS UI Gothic", "Yu Gothic UI", sans-serif;
-  --mono: "MS Gothic", "BIZ UDGothic", Consolas, monospace;
+  --font: "MS Gothic", "BIZ UDGothic", "MS UI Gothic", "Meiryo UI", sans-serif;
+  --mono: var(--font);
 }
 
 *,
@@ -55,8 +55,11 @@ pre,
 button,
 input,
 select,
-textarea {
+textarea,
+pre,
+option {
   font: inherit;
+  font-family: inherit;
   color: inherit;
 }
 
@@ -120,6 +123,9 @@ pre:focus-visible {
 
 /* ---- 全体 ---- */
 .app {
+  border: 1px solid;
+  border-color: var(--face-light) var(--dark) var(--dark) var(--face-light);
+  box-shadow: inset -1px -1px var(--shadow), inset 1px 1px var(--hilite);
   display: flex;
   flex-direction: column;
   height: 100%;
@@ -268,14 +274,43 @@ pre:focus-visible {
   border-right: 1px solid var(--hilite);
   flex: none;
 }
+.tb-combos {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+  padding-left: 8px;
+  min-width: 0;
+  flex: 0 1 auto;
+}
 .tb-combo {
   display: flex;
   align-items: center;
-  gap: 4px;
-  margin-left: auto;
-  padding-left: 8px;
-  flex: 0 1 280px;
-  min-width: 120px;
+  gap: 3px;
+  min-width: 0;
+}
+.tb-model {
+  flex: 0 1 210px;
+  width: 210px;
+}
+.tb-effort {
+  flex: 0 1 100px;
+  width: 100px;
+}
+.tb-rule {
+  flex: 0 1 170px;
+  width: 170px;
+}
+.tb-fetch {
+  flex: none;
+  width: 18px;
+  height: 21px;
+  padding: 0;
+  border: 1px solid transparent;
+  background: transparent;
+}
+.tb-fetch:hover {
+  border-color: var(--hilite) var(--shadow) var(--shadow) var(--hilite);
 }
 .tb-combo label {
   white-space: nowrap;
@@ -505,6 +540,7 @@ pre:focus-visible {
 }
 .detail-note {
   margin: 0 0 4px;
+  min-height: 16px;
   color: var(--dim);
 }
 .detail-grid {
@@ -896,12 +932,13 @@ label.check {
 .table-box {
   background: #fff;
   overflow: auto;
-  min-height: 90px;
-  max-height: 200px;
+  height: 130px;
+  flex: none;
 }
 .table-box.tall {
   flex: 1;
-  max-height: none;
+  height: auto;
+  min-height: 0;
 }
 .confirm-list {
   margin-top: 10px;
@@ -941,4 +978,145 @@ label.check {
 }
 .confirm {
   width: 100%;
+}
+
+/* ---- 予約領域（表示の出し入れで高さが変わらないようにする） ---- */
+.slot {
+  min-height: 16px;
+  margin-top: 2px;
+}
+.inline-result {
+  min-width: 110px;
+  min-height: 21px;
+}
+.settings-intro {
+  margin-bottom: 6px;
+}
+.provider-group .bedrock-grid {
+  margin: 6px 0;
+}
+.provider-group .btn-row {
+  min-height: 25px;
+}
+
+/* ---- 編集可能コンボボックス ---- */
+.combo {
+  position: relative;
+  display: inline-flex;
+  width: 100%;
+}
+.combo.short {
+  width: 150px;
+}
+.combo-input {
+  flex: 1;
+  width: auto;
+}
+.combo-btn {
+  flex: none;
+  width: 17px;
+  height: 21px;
+  padding: 0;
+  font-size: 8px;
+  line-height: 1;
+  background: var(--face);
+  border: 1px solid;
+  border-color: var(--hilite) var(--dark) var(--dark) var(--hilite);
+  box-shadow: inset -1px -1px var(--shadow);
+}
+.combo-btn:active {
+  border-color: var(--dark) var(--hilite) var(--hilite) var(--dark);
+  box-shadow: none;
+}
+.combo-list {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 100%;
+  z-index: 40;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  background: #fff;
+  border: 1px solid #000;
+  max-height: 180px;
+  overflow: auto;
+}
+.combo-opt {
+  padding: 1px 4px;
+  white-space: nowrap;
+}
+.combo-opt.active {
+  background: var(--sel);
+  color: #fff;
+}
+.combo-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.combo-row .hint {
+  margin: 0;
+}
+
+/* ---- タイトルバー ---- */
+.titlebar {
+  display: flex;
+  align-items: center;
+  flex: none;
+  height: 22px;
+  margin: 1px 1px 0;
+  padding: 0 2px 0 3px;
+  gap: 4px;
+  color: #fff;
+  font-weight: bold;
+  background: linear-gradient(90deg, var(--title-a), var(--title-b));
+}
+.titlebar.inactive {
+  color: #d4d0c8;
+  background: linear-gradient(90deg, #808080, #c0c0c0);
+}
+.tt-icon {
+  display: flex;
+  align-items: center;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  height: 16px;
+}
+.tt-text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.tt-btns {
+  display: flex;
+  gap: 2px;
+}
+.tt-btn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 14px;
+  padding: 0;
+  background: var(--face);
+  border: 1px solid;
+  border-color: var(--hilite) var(--dark) var(--dark) var(--hilite);
+  box-shadow: inset -1px -1px var(--shadow);
+}
+.tt-btn:active {
+  border-color: var(--dark) var(--hilite) var(--hilite) var(--dark);
+  box-shadow: none;
+  padding: 1px 0 0 1px;
+}
+.tt-close {
+  margin-left: 2px;
+}
+.table-box.confirm-list {
+  height: auto;
+  min-height: 90px;
+  max-height: 260px;
 }

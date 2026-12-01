@@ -33,7 +33,7 @@ export default function DetailPane(props: {
   const error = r.status === "failed" || r.status === "error" ? r.message : undefined;
   return (
     <div className="detail" aria-label="選択中のファイルの詳細">
-      {props.selectedCount > 1 && <div className="detail-note">{props.selectedCount} 件を選択中（先頭の 1 件を表示しています）</div>}
+      <div className="detail-note">{props.selectedCount > 1 ? `${props.selectedCount} 件を選択中（先頭の 1 件を表示しています）` : " "}</div>
       <div className="detail-grid">
         <Group title="ファイル">
           <dl className="kv">
