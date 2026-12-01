@@ -1,5 +1,5 @@
 //! ループバックの MCP サーバー。LLM が命名案を登録する `propose_filename` ツールと、
-//! 画像ファイルのときだけ、範囲を切り出して見る `view_region` ツールを公開する。
+//! 画像ファイル・PDF のときだけ、画像を見るツール（`view_region`、PDF は `view_page` も）を公開する。
 //! 1 ファイルごとに専用のサーバー（ポートとトークンは毎回新規）を立てる。
 
 use std::sync::{Arc, Mutex};
@@ -23,6 +23,8 @@ use rmcp::{
     ErrorData, ServerHandler,
 };
 use base64::Engine as _;
+
+use crate::extract::{VisualSource, MAX_VIEW_CALLS};
 use serde_json::{json, Value};
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
@@ -32,11 +34,12 @@ pub const SERVER_NAME: &str = "llmfr";
 pub const TOOL_NAME: &str = "propose_filename";
 /// Claude Code 系アダプターが権限要求に載せる、MCP ツールの完全名。
 pub const QUALIFIED_TOOL: &str = "mcp__llmfr__propose_filename";
-/// 画像の一部を元の解像度で切り出して返すツール（読み取りだけ。ファイルは変えない）。
+/// 画像・PDF のページの一部を高い解像度で返すツール（読み取りだけ。ファイルは変えない）。
 pub const REGION_TOOL: &str = "view_region";
 pub const QUALIFIED_REGION_TOOL: &str = "mcp__llmfr__view_region";
-/// 1 ファイルあたりの `view_region` の呼び出し回数の上限。
-pub const MAX_REGION_CALLS: u32 = 6;
+/// PDF のページ全体を画像で返すツール（読み取りだけ）。
+pub const PAGE_TOOL: &str = "view_page";
+pub const QUALIFIED_PAGE_TOOL: &str = "mcp__llmfr__view_page";
 const MAX_NAME_CHARS: usize = 200;
 const MAX_REASON_CHARS: usize = 1000;
 
@@ -90,9 +93,8 @@ pub(crate) fn validate(arguments: &serde_json::Map<String, Value>) -> Result<Pro
 #[derive(Clone, Default)]
 struct ProposalServer {
     result: Arc<Mutex<Option<Proposed>>>,
-    /// 画像ファイルのときの元画像（`view_region` 用）。無ければツールを出さない。
-    region: Option<Arc<crate::extract::RegionSource>>,
-    region_calls: Arc<Mutex<u32>>,
+    /// 画像を見るツールの元（画像ファイル・PDF）。無ければツールを出さない。
+    visual: Option<Arc<VisualSource>>,
 }
 
 impl ProposalServer {
@@ -110,33 +112,83 @@ impl ProposalServer {
 }
 
 impl ProposalServer {
-    async fn view_region(&self, arguments: serde_json::Map<String, Value>) -> CallToolResult {
-        let Some(source) = self.region.clone() else {
+    /// `view_page`・`view_region`。回数はファイル単位で数える（聞き直しでも増えない）。
+    async fn view(&self, tool: &str, arguments: serde_json::Map<String, Value>) -> CallToolResult {
+        let Some(source) = self.visual.clone() else {
             return CallToolResult::error(vec![ContentBlock::text("Unknown tool.")]);
         };
-        {
-            let Ok(mut calls) = self.region_calls.lock() else {
-                return CallToolResult::error(vec![ContentBlock::text("Unavailable.")]);
-            };
-            if *calls >= MAX_REGION_CALLS {
-                return CallToolResult::error(vec![ContentBlock::text(format!(
-                    "view_region can be used at most {MAX_REGION_CALLS} times. Decide the name now and call propose_filename."
-                ))]);
-            }
-            *calls += 1;
+        if tool == PAGE_TOOL && !source.is_pdf() {
+            return CallToolResult::error(vec![ContentBlock::text("Unknown tool.")]);
+        }
+        if !source.take_call() {
+            return CallToolResult::error(vec![ContentBlock::text(format!(
+                "view_page and view_region can be used at most {MAX_VIEW_CALLS} times in total. Decide the name now and call propose_filename."
+            ))]);
         }
         let number = |key: &str| arguments.get(key).and_then(Value::as_f64).unwrap_or(f64::NAN);
-        let (x, y, w, h) = (number("x"), number("y"), number("width"), number("height"));
-        // 大きな画像の読み込み・切り出しは時間がかかるので、別スレッドで行う。
-        match tokio::task::spawn_blocking(move || source.crop(x, y, w, h)).await {
-            Ok(Ok(region)) => CallToolResult::success(vec![
-                ContentBlock::text(region.description),
-                ContentBlock::image(base64::engine::general_purpose::STANDARD.encode(&region.png), "image/png"),
+        let page = arguments
+            .get("page")
+            .and_then(Value::as_f64)
+            .filter(|p| p.is_finite() && p.fract() == 0.0 && *p >= 1.0 && *p <= f64::from(u32::MAX))
+            .map(|p| p as u32);
+        let rect = (number("x"), number("y"), number("width"), number("height"));
+        let is_page = tool == PAGE_TOOL;
+        // 画像の展開・PDF の描画は時間がかかるので、別スレッドで行う。
+        let made = tokio::task::spawn_blocking(move || {
+            if is_page {
+                source.page(page.ok_or("`page` (1-based page number) is required.")?)
+            } else {
+                source.region(page, rect)
+            }
+        })
+        .await;
+        match made {
+            Ok(Ok(view)) => CallToolResult::success(vec![
+                ContentBlock::text(view.description),
+                ContentBlock::image(base64::engine::general_purpose::STANDARD.encode(&view.png), "image/png"),
             ]),
             Ok(Err(error)) => CallToolResult::error(vec![ContentBlock::text(error)]),
             Err(error) => CallToolResult::error(vec![ContentBlock::text(error.to_string())]),
         }
     }
+}
+
+/// 画像を見るツールの定義（PDF では `view_page` と、ページを指定する `view_region`）。
+fn view_tools(pdf: bool) -> Vec<Tool> {
+    let fraction = |what: &str| json!({"type": "number", "minimum": 0, "maximum": 1, "description": what});
+    let target = if pdf { "page" } else { "image" };
+    let mut properties = serde_json::Map::new();
+    let mut required = vec![json!("x"), json!("y"), json!("width"), json!("height")];
+    if pdf {
+        properties.insert("page".into(), json!({"type": "integer", "minimum": 1, "description": "Page number (1-based)."}));
+        required.insert(0, json!("page"));
+    }
+    properties.insert("x".into(), fraction(&format!("Left edge, as a fraction of the whole {target} width (0 = left).")));
+    properties.insert("y".into(), fraction(&format!("Top edge, as a fraction of the whole {target} height (0 = top).")));
+    properties.insert("width".into(), fraction(&format!("Width as a fraction of the whole {target} width.")));
+    properties.insert("height".into(), fraction(&format!("Height as a fraction of the whole {target} height.")));
+    let region_schema = json!({"type": "object", "additionalProperties": false, "required": required, "properties": properties});
+    let region_text = if pdf {
+        "Return a part of a PDF page rendered at high resolution, to read small text such as a drawing title block. Coordinates are fractions (0 to 1) of the whole page, origin at the top-left. Use only when needed."
+    } else {
+        "Return a part of the attached image at its original resolution, to read small text such as a drawing title block. Coordinates are fractions (0 to 1) of the whole image, origin at the top-left. Use only when needed."
+    };
+    let mut tools = Vec::new();
+    if pdf {
+        let page_schema = json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["page"],
+            "properties": {"page": {"type": "integer", "minimum": 1, "description": "Page number (1-based)."}}
+        });
+        tools.push(Tool::new(
+            PAGE_TOOL,
+            "Return one page of the PDF as an image. Use only when the extracted text is not enough to decide the name (for example a title block, stamps, or layout that the text does not show).",
+            Arc::new(page_schema.as_object().expect("object schema").clone()),
+        ));
+    }
+    tools.push(Tool::new(REGION_TOOL, region_text, Arc::new(region_schema.as_object().expect("object schema").clone())));
+    tools
 }
 
 impl ServerHandler for ProposalServer {
@@ -179,23 +231,8 @@ impl ServerHandler for ProposalServer {
             Arc::new(schema.as_object().expect("object schema").clone()),
         );
         let mut tools = vec![tool];
-        if self.region.is_some() {
-            let schema = json!({
-                "type": "object",
-                "additionalProperties": false,
-                "required": ["x", "y", "width", "height"],
-                "properties": {
-                    "x": {"type": "number", "minimum": 0, "maximum": 1, "description": "Left edge, as a fraction of the whole image width (0 = left)."},
-                    "y": {"type": "number", "minimum": 0, "maximum": 1, "description": "Top edge, as a fraction of the whole image height (0 = top)."},
-                    "width": {"type": "number", "exclusiveMinimum": 0, "maximum": 1, "description": "Width as a fraction of the whole image width."},
-                    "height": {"type": "number", "exclusiveMinimum": 0, "maximum": 1, "description": "Height as a fraction of the whole image height."}
-                }
-            });
-            tools.push(Tool::new(
-                REGION_TOOL,
-                "Return a part of the attached image at its original resolution, to read small text such as a drawing title block. Coordinates are fractions (0 to 1) of the whole image, origin at the top-left. Use only when needed.",
-                Arc::new(schema.as_object().expect("object schema").clone()),
-            ));
+        if let Some(source) = &self.visual {
+            tools.extend(view_tools(source.is_pdf()));
         }
         Ok(ListToolsResult::with_all_items(tools))
     }
@@ -205,8 +242,8 @@ impl ServerHandler for ProposalServer {
         request: CallToolRequestParams,
         _: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
-        if request.name == REGION_TOOL {
-            return Ok(self.view_region(request.arguments.unwrap_or_default()).await.into());
+        if request.name == REGION_TOOL || request.name == PAGE_TOOL {
+            return Ok(self.view(&request.name, request.arguments.unwrap_or_default()).await.into());
         }
         let outcome: Result<(), String> = if request.name == TOOL_NAME {
             let arguments = request.arguments.unwrap_or_default();
@@ -232,18 +269,15 @@ pub struct ProposalEndpoint {
 }
 
 impl ProposalEndpoint {
-    /// `region` は画像ファイルのパス（`view_region` を出す）。それ以外のファイルは None。
-    pub async fn start(region: Option<&std::path::Path>) -> Result<Self, String> {
+    /// `visual` があれば画像を見るツールを出す（画像ファイル・PDF）。それ以外のファイルは None。
+    pub async fn start(visual: Option<Arc<VisualSource>>) -> Result<Self, String> {
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
             .await
             .map_err(|error| format!("ローカル MCP サーバーを起動できませんでした ({error})"))?;
         let address = listener.local_addr().map_err(|error| error.to_string())?;
         let authorization = format!("Bearer {}", Uuid::new_v4());
         let expected = authorization.clone();
-        let server = ProposalServer {
-            region: region.map(|path| Arc::new(crate::extract::RegionSource::new(path))),
-            ..ProposalServer::default()
-        };
+        let server = ProposalServer { visual, ..ProposalServer::default() };
         let handler = server.clone();
         let stop = CancellationToken::new();
         let service_stop = stop.clone();
@@ -328,6 +362,15 @@ mod tests {
         assert!(validate(&args(json!({"name":long,"reason":"r","confidence":0.5}))).is_err());
         assert!(validate(&args(json!({"name":"a","reason":"r","confidence":-1}))).is_err());
         assert!(validate(&args(json!({"name":"a","reason":"r"}))).is_err());
+    }
+
+    #[test]
+    fn view_tools_for_images_and_pdfs() {
+        let names = |pdf| view_tools(pdf).iter().map(|t| t.name.to_string()).collect::<Vec<_>>();
+        assert_eq!(names(false), [REGION_TOOL]);
+        assert_eq!(names(true), [PAGE_TOOL, REGION_TOOL]);
+        let region = view_tools(true).pop().unwrap();
+        assert_eq!(region.input_schema["required"][0], "page");
     }
 
     #[test]

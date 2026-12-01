@@ -1,6 +1,6 @@
 [package]
 name = "llm-file-rename"
-version = "0.0.1-dev7"
+version = "0.0.1-dev8"
 description = "LLMでファイルの中身を読み取り、ルールに沿ってファイル名を付け直すアプリ"
 license = "MIT"
 edition = "2021"

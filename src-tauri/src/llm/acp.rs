@@ -24,7 +24,10 @@ use uuid::Uuid;
 use super::{
     codexhome,
     login::{hide_console, AWS_REMOVED_ENV, CLAUDE_REMOVED_ENV, CODEX_REMOVED_ENV},
-    mcp::{ProposalEndpoint, QUALIFIED_REGION_TOOL, QUALIFIED_TOOL, REGION_TOOL, SERVER_NAME, TOOL_NAME},
+    mcp::{
+        ProposalEndpoint, PAGE_TOOL, QUALIFIED_PAGE_TOOL, QUALIFIED_REGION_TOOL, QUALIFIED_TOOL, REGION_TOOL,
+        SERVER_NAME, TOOL_NAME,
+    },
     models::{find_option, option_value, option_values, split_model_id},
 };
 use crate::model::{ConnectionSettings, Provider};
@@ -178,7 +181,8 @@ pub(crate) struct Observed {
     pub last_text: String,
     pub rejected: Vec<String>,
     /// tool_call 通知で知った、ツール呼び出し ID → 表示名（権限要求に名前が載らないアダプター向け）。
-    tool_titles: std::collections::HashMap<String, String>,
+    /// tool_call 通知で分かった、呼び出しごとのツールの情報（権限要求の判定用）。
+    tool_titles: std::collections::HashMap<String, ToolSeen>,
 }
 
 impl Observed {
@@ -407,12 +411,7 @@ impl Connection {
             Some("usage_update") => self.observed.add_model(update["_meta"]["_claude/model"].as_str()),
             Some("tool_call") => {
                 if let Some(call_id) = update["toolCallId"].as_str() {
-                    let raw = &update["rawInput"];
-                    let title = match (raw["server"].as_str(), raw["tool"].as_str()) {
-                        (Some(server), Some(tool)) => format!("mcp.{server}.{tool}"),
-                        _ => update["title"].as_str().unwrap_or("").to_owned(),
-                    };
-                    self.observed.tool_titles.insert(call_id.to_owned(), title);
+                    self.observed.tool_titles.insert(call_id.to_owned(), ToolSeen::from_call(update));
                 }
             }
             Some("agent_message_chunk") => {
@@ -435,18 +434,22 @@ impl Connection {
         }
         let same_session = self.session.as_deref().is_some_and(|session| params["sessionId"] == session);
         // ツールの識別: 要求の rawInput（サーバー名・ツール名）→ 同じ呼び出しの tool_call 通知 → 表示名、の順に見る。
-        let raw = &params["toolCall"]["rawInput"];
-        let from_raw = match (raw["server"].as_str(), raw["tool"].as_str()) {
-            (Some(server), Some(tool)) => Some(format!("mcp.{server}.{tool}")),
-            _ => None,
-        };
+        let request = ToolSeen::from_call(&params["toolCall"]);
         let observed = params["toolCall"]["toolCallId"]
             .as_str()
             .and_then(|call_id| self.observed.tool_titles.get(call_id).cloned());
-        let shown_title = params["toolCall"]["title"].as_str().map(str::to_owned);
-        // 最初に分かったものだけで判定する（rawInput が別のツールを示していれば、表示名では許可しない）。
-        let title = from_raw.or(observed).or(shown_title).unwrap_or_default();
-        let allowed = same_session && is_own_tool(&title);
+        // ツール名（要求 → 同じ呼び出しの tool_call 通知）を優先し、分からないときだけ表示名で判定する。
+        // 表示名は、実行系（コマンド・ファイル操作など）の呼び出しでは LLM が中身を決められるので使わない。
+        let identified = request.name.clone().or_else(|| observed.as_ref().and_then(|o| o.name.clone()));
+        let title_ok = request.title_usable() && observed.as_ref().is_none_or(ToolSeen::title_usable);
+        let shown_title = request.title.clone().or_else(|| observed.and_then(|o| o.title)).unwrap_or_default();
+        let (title, judged) = match identified {
+            Some(name) => (name.clone(), name),
+            None if title_ok => (shown_title.clone(), shown_title),
+            // 実行系の呼び出しの表示名では許可しない
+            None => (shown_title, String::new()),
+        };
+        let allowed = same_session && is_own_tool(&judged);
         if !allowed {
             let shown: String =
                 if title.is_empty() { "不明なツール".to_owned() } else { title.chars().take(80).collect() };
@@ -492,7 +495,7 @@ impl Connection {
         let mut params = json!({"cwd": directory, "mcpServers": servers});
         if self.adapter == Adapter::Claude {
             let mut options = json!({
-                "tools": [], "allowedTools": [QUALIFIED_TOOL, QUALIFIED_REGION_TOOL], "strictMcpConfig": true,
+                "tools": [], "allowedTools": [QUALIFIED_TOOL, QUALIFIED_REGION_TOOL, QUALIFIED_PAGE_TOOL], "strictMcpConfig": true,
                 "settingSources": [], "settings": {"disableAllHooks": true},
                 "allowDangerouslySkipPermissions": false, "persistSession": false,
                 "promptSuggestions": false, "maxTurns": 6
@@ -731,10 +734,48 @@ fn mask_bearer(text: &str) -> String {
 /// 表示名の部分一致では判定しない（別の操作の説明に同じ語が含まれても許可しないように）。
 /// Claude は `mcp__llmfr__propose_filename`、Codex はツール呼び出しの rawInput から作る
 /// `mcp.llmfr.propose_filename`（と `llmfr.propose_filename`・`llmfr/propose_filename`）と完全に一致するときだけ許可する。
+/// 呼び出しごとのツールの情報。
+#[derive(Clone, Debug, Default)]
+struct ToolSeen {
+    /// アダプターが付けたツール名（`rawInput` の server/tool、`_meta.claudeCode.toolName`）。
+    name: Option<String>,
+    /// 表示名。
+    title: Option<String>,
+    /// 種類（`execute`・`edit` など。MCP のツールは `other`）。
+    kind: Option<String>,
+    /// 引数にコマンド・パス・URL があるか（実行系・ファイル操作のツールの印）。
+    operates: bool,
+}
+
+impl ToolSeen {
+    fn from_call(call: &Value) -> Self {
+        let raw = &call["rawInput"];
+        let name = match (raw["server"].as_str(), raw["tool"].as_str()) {
+            (Some(server), Some(tool)) => Some(format!("mcp.{server}.{tool}")),
+            _ => call["_meta"]["claudeCode"]["toolName"].as_str().map(str::to_owned),
+        };
+        let operates = ["command", "cmd", "file_path", "path", "url", "old_string", "content"]
+            .iter()
+            .any(|key| !raw[*key].is_null());
+        Self {
+            name,
+            title: call["title"].as_str().map(str::to_owned),
+            kind: call["kind"].as_str().map(str::to_owned),
+            operates,
+        }
+    }
+
+    /// 表示名で判定してよいか（MCP のツールらしい呼び出しで、実行系・ファイル操作の印が無い）。
+    fn title_usable(&self) -> bool {
+        !self.operates && self.kind.as_deref().is_none_or(|kind| kind == "other")
+    }
+}
+
 fn is_own_tool(title: &str) -> bool {
     title == QUALIFIED_TOOL
         || title == QUALIFIED_REGION_TOOL
-        || [TOOL_NAME, REGION_TOOL].iter().any(|tool| {
+        || title == QUALIFIED_PAGE_TOOL
+        || [TOOL_NAME, REGION_TOOL, PAGE_TOOL].iter().any(|tool| {
             title == format!("mcp.{SERVER_NAME}.{tool}")
                 || title == format!("{SERVER_NAME}.{tool}")
                 || title == format!("{SERVER_NAME}/{tool}")
@@ -818,6 +859,8 @@ mod tests {
         assert!(!super::is_own_tool("mcp__llmfr__propose_filename_and_more"));
         assert!(super::is_own_tool("mcp__llmfr__view_region"));
         assert!(super::is_own_tool("mcp.llmfr.view_region"));
+        assert!(super::is_own_tool("mcp__llmfr__view_page"));
+        assert!(!super::is_own_tool("mcp__llmfr__view_pages"));
         assert!(!super::is_own_tool("mcp__other__view_region"));
     }
 

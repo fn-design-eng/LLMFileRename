@@ -1,6 +1,6 @@
 {
   "name": "llm-file-rename",
-  "version": "0.0.1-dev7",
+  "version": "0.0.1-dev8",
   "private": true,
   "type": "module",
   "scripts": {

@@ -31,12 +31,20 @@ pub struct FolderNames {
 
 #[derive(Default)]
 pub struct NameRegistry {
-    /// フォルダ（小文字）→ 名前（小文字）→ 表示用の名前。
+    /// フォルダ → 名前（小文字）→ 表示用の名前。
     folders: HashMap<String, HashMap<String, String>>,
+    /// パス（小文字）→ フォルダの実体の場所（ジャンクション・シンボリックリンクを解決したもの）。
+    /// 同じフォルダを別のパスで追加しても、同じフォルダとして数える。
+    resolved: HashMap<String, String>,
 }
 
-fn folder_key(dir: &Path) -> String {
+fn path_text(dir: &Path) -> String {
     dir.to_string_lossy().trim_end_matches(['\\', '/']).to_lowercase()
+}
+
+/// フォルダの実体の場所（解決できなければパスそのもの）。
+fn resolve(dir: &Path) -> String {
+    std::fs::canonicalize(dir).map(|real| path_text(&real)).unwrap_or_else(|_| path_text(dir))
 }
 
 fn parent(path: &str) -> PathBuf {
@@ -54,6 +62,11 @@ impl NameRegistry {
     /// 対象ファイルのフォルダにある名前と、今回は作り直さない行の命名案（`reserved`）を使用済みにする。
     pub fn new(files: &[FileEntry], reserved: &[RenameRequest]) -> Self {
         let mut registry = Self::default();
+        let mut dirs: HashSet<PathBuf> = files.iter().map(|f| parent(&f.path)).collect();
+        dirs.extend(reserved.iter().map(|r| parent(&r.path)));
+        for dir in &dirs {
+            registry.resolved.insert(path_text(dir), resolve(dir));
+        }
         let dirs: HashSet<PathBuf> = files.iter().map(|f| parent(&f.path)).collect();
         for dir in dirs {
             let names = std::fs::read_dir(&dir)
@@ -79,9 +92,15 @@ impl NameRegistry {
         registry
     }
 
+    fn folder_key(&self, dir: &Path) -> String {
+        let text = path_text(dir);
+        self.resolved.get(&text).cloned().unwrap_or(text)
+    }
+
     fn insert(&mut self, dir: &Path, name: &str) {
+        let key = self.folder_key(dir);
         self.folders
-            .entry(folder_key(dir))
+            .entry(key)
             .or_default()
             .insert(name.to_lowercase(), name.to_owned());
     }
@@ -94,7 +113,7 @@ impl NameRegistry {
         }
         !self
             .folders
-            .get(&folder_key(&parent(&file.path)))
+            .get(&self.folder_key(&parent(&file.path)))
             .is_some_and(|names| names.contains_key(&lower))
     }
 
@@ -113,7 +132,7 @@ impl NameRegistry {
         let own = file.name.to_lowercase();
         let mut taken: Vec<String> = self
             .folders
-            .get(&folder_key(&dir))
+            .get(&self.folder_key(&dir))
             .map(|names| {
                 names
                     .iter()
@@ -141,16 +160,29 @@ impl NameRegistry {
             preset.separator.as_str()
         };
         let max = preset.max_length.max(1);
-        for n in 2u32.. {
-            let suffix = format!("{separator}{n}");
-            let keep = max.saturating_sub(suffix.chars().count()).max(1);
-            let base: String = stem.chars().take(keep).collect();
-            let candidate = format!("{}{suffix}", base.trim_end_matches(|c: char| c == '.' || c.is_whitespace()));
+        let mut n = 2u64;
+        loop {
+            let number = n.to_string();
+            let suffix = format!("{separator}{number}");
+            // 最大文字数に収まるよう、元の名前を削って連番を付ける。番号だけでも収まらない場合
+            // （最大文字数が極端に小さく、短い番号が使い切られたとき）だけ、上限を超える。
+            let candidate = if number.chars().count() > max {
+                format!("{stem}{suffix}")
+            } else {
+                let keep = max.saturating_sub(suffix.chars().count());
+                let base: String = stem.chars().take(keep).collect();
+                let base = base.trim_end_matches(|c: char| c == '.' || c.is_whitespace());
+                if base.is_empty() {
+                    number
+                } else {
+                    format!("{base}{suffix}")
+                }
+            };
             if self.claim(file, &crate::rules::with_extension(&candidate, &file.extension)) {
                 return candidate;
             }
+            n += 1;
         }
-        unreachable!("連番は必ず見つかる")
     }
 }
 
@@ -201,6 +233,30 @@ mod tests {
     }
 
     #[test]
+    fn same_folder_through_another_path_is_one_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        let link = dir.path().join("link");
+        // ジャンクション（管理者権限なしで作れる）。作れない環境では確かめない。
+        let made = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(&link)
+            .arg(&real)
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if !made {
+            return;
+        }
+        std::fs::write(real.join("a.pdf"), b"x").unwrap();
+        std::fs::write(real.join("b.pdf"), b"x").unwrap();
+        let (a, b) = (entry(&real, "a.pdf"), entry(&link, "b.pdf"));
+        let mut reg = NameRegistry::new(&[a.clone(), b.clone()], &[]);
+        assert!(reg.claim(&a, "見積書.pdf"));
+        assert!(!reg.claim(&b, "見積書.pdf"), "別のパスでも同じフォルダ");
+    }
+
+    #[test]
     fn reserved_proposals_and_length_limit() {
         let dir = tempfile::tempdir().unwrap();
         let a = entry(dir.path(), "a.pdf");
@@ -209,5 +265,9 @@ mod tests {
         assert!(!reg.is_free(&a, "abcde.pdf"));
         let preset = RulePreset { max_length: 5, ..RulePreset::default() };
         assert_eq!(reg.claim_numbered(&a, "abcde", &preset), "abc_2");
+        // 連番の区切りと番号だけで最大文字数になる場合も、上限を超えない
+        let tiny = RulePreset { max_length: 2, ..RulePreset::default() };
+        assert_eq!(reg.claim_numbered(&a, "abcde", &tiny), "2");
+        assert_eq!(reg.claim_numbered(&a, "abcde", &tiny), "3");
     }
 }

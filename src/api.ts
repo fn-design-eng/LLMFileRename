@@ -50,7 +50,8 @@ export const api = {
       presetName,
     }),
   listHistory: () => invoke<RenameBatch[]>("list_history"),
-  undoBatch: (id: string) => invoke<RenameOutcome[]>("undo_batch", { id }),
+  undoBatch: (id: string) =>
+    invoke<{ outcomes: RenameOutcome[]; historyError: string | null }>("undo_batch", { id }),
   openPath: (path: string, reveal: boolean) => invoke<void>("open_path", { path, reveal }),
 };
 
