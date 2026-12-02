@@ -481,6 +481,7 @@ async fn ask_stem(
         images: content.images.clone(),
         // 画像ファイル・PDF なら、LLM がページや一部を画像で見られるようにする
         visual,
+        label: file.id.clone(),
     };
     let raw = agent.propose(input, cancel).await?;
     match rules::sanitize_stem(&raw.name, preset, &file.extension) {
@@ -736,7 +737,7 @@ mod pipeline_tests {
 {extra}
 "));
         }
-        let input = llm::ProposalInput { prompt, images: content.images.clone(), visual };
+        let input = llm::ProposalInput { prompt, images: content.images.clone(), visual, label: String::new() };
         let result = agent.propose(input, &CancellationToken::new()).await;
         agent.shutdown().await;
         match result {

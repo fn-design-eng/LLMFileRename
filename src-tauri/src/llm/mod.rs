@@ -31,6 +31,8 @@ pub struct ProposalInput {
     /// 画像を見るツールの元（画像ファイル・PDF）。あれば LLM が MCP の `view_page`・`view_region` で
     /// ページや一部を画像で見られる。同じファイルの聞き直しでは同じものを渡す（回数をファイル単位で数える）。
     pub visual: Option<std::sync::Arc<crate::extract::VisualSource>>,
+    /// ログに残すときの識別子（一覧の行の ID）。ファイル名・中身は入れない。
+    pub label: String,
 }
 
 #[derive(Clone, Debug)]
