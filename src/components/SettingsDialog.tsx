@@ -320,7 +320,7 @@ export default function SettingsDialog(props: Props) {
                   <label htmlFor="b-profile">AWS プロファイル</label>
                   <input id="b-profile" className="input" value={settings.bedrock.profile} onChange={(e) => setBedrock({ profile: e.target.value })} />
                   <label htmlFor="b-region">リージョン</label>
-                  <input id="b-region" className="input" placeholder="ap-northeast-1" value={settings.bedrock.region} onChange={(e) => setBedrock({ region: e.target.value })} />
+                  <input id="b-region" className="input" value={settings.bedrock.region} onChange={(e) => setBedrock({ region: e.target.value })} />
                   <label htmlFor="b-models">利用できるモデル ID</label>
                   <div>
                     <textarea

@@ -225,7 +225,7 @@ pub(crate) fn validate_bedrock(settings: &ConnectionSettings) -> Result<(), Stri
         return Err("AWS プロファイル名を入力してください。".into());
     }
     if bedrock.region.trim().is_empty() {
-        return Err("AWS リージョンを入力してください。".into());
+        return Err("AWS リージョンを入力してください（例: ap-northeast-1）。".into());
     }
     if !super::bedrock::valid_region(bedrock.region.trim()) {
         return Err(format!("AWS リージョン「{}」の書き方が正しくありません（例: ap-northeast-1）。", bedrock.region));
