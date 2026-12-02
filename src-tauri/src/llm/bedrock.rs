@@ -334,8 +334,73 @@ pub(crate) async fn propose(settings: &ConnectionSettings, input: &ProposalInput
     converse(settings, input, model, move |body| async move { invoke(settings, model, &body).await }).await
 }
 
+/// 1 ファイル分のトークン使用量。手放すとき（成功・失敗・中止のどれでも）に `llmfr.log` へ 1 行残す。
+/// 残すのは数とモデル ID だけで、本文・名前は書かない。
+#[derive(Debug, Default)]
+struct Usage {
+    label: String,
+    model: String,
+    /// 応答を受け取った呼び出しの回数（中止で応答を待たずに終わった呼び出しは数えられない）。
+    calls: u64,
+    input: u64,
+    output: u64,
+    cache_write: u64,
+    cache_read: u64,
+    outcome: &'static str,
+}
+
+impl Usage {
+    fn new(label: &str, model: &str) -> Self {
+        Self { label: label.to_owned(), model: model.to_owned(), outcome: "中断", ..Self::default() }
+    }
+
+    /// 応答の `usage` を足す。
+    fn add(&mut self, usage: &Value) {
+        let n = |key: &str| usage[key].as_u64().unwrap_or(0);
+        self.calls += 1;
+        self.input += n("input_tokens");
+        self.output += n("output_tokens");
+        self.cache_write += n("cache_creation_input_tokens");
+        self.cache_read += n("cache_read_input_tokens");
+    }
+
+    fn summary(&self) -> String {
+        let label = if self.label.is_empty() { String::new() } else { format!(" {}", self.label) };
+        format!(
+            "Bedrock 使用量{label}: 結果={} モデル={} 呼び出し={} 入力={} 出力={} キャッシュ作成={} キャッシュ読込={}",
+            self.outcome, self.model, self.calls, self.input, self.output, self.cache_write, self.cache_read
+        )
+    }
+}
+
+impl Drop for Usage {
+    fn drop(&mut self) {
+        if self.calls > 0 {
+            crate::log_line(&self.summary());
+        }
+    }
+}
+
 /// ツールの往復。`call` は要求の本文を受け取り、応答の本文を返す（テストでは台本の応答を返す）。
-async fn converse<F, Fut>(settings: &ConnectionSettings, input: &ProposalInput, model_id: &str, mut call: F) -> Result<RawProposal, String>
+async fn converse<F, Fut>(settings: &ConnectionSettings, input: &ProposalInput, model_id: &str, call: F) -> Result<RawProposal, String>
+where
+    F: FnMut(Value) -> Fut,
+    Fut: std::future::Future<Output = Result<Value, String>>,
+{
+    // 中止・制限時間でこの処理ごと捨てられたときは、「中断」のまま記録される。
+    let mut usage = Usage::new(&input.label, model_id);
+    let result = converse_counted(settings, input, model_id, call, &mut usage).await;
+    usage.outcome = if result.is_ok() { "成功" } else { "失敗" };
+    result
+}
+
+async fn converse_counted<F, Fut>(
+    settings: &ConnectionSettings,
+    input: &ProposalInput,
+    model_id: &str,
+    mut call: F,
+    usage: &mut Usage,
+) -> Result<RawProposal, String>
 where
     F: FnMut(Value) -> Fut,
     Fut: std::future::Future<Output = Result<Value, String>>,
@@ -347,6 +412,7 @@ where
     let mut said = String::new();
     for _ in 0..MAX_TURNS {
         let response = call(request_body(settings, &tools, &messages)).await?;
+        usage.add(&response["usage"]);
         let content = response["content"].as_array().cloned().unwrap_or_default();
         let text: String = content
             .iter()
@@ -515,7 +581,7 @@ mod tests {
 
     #[test]
     fn offers_only_own_tools() {
-        let input = ProposalInput { prompt: "p".into(), images: vec![vec![1, 2]], visual: None };
+        let input = ProposalInput { prompt: "p".into(), images: vec![vec![1, 2]], visual: None, label: String::new() };
         let names: Vec<String> = tool_definitions(&input).iter().map(|t| t["name"].as_str().unwrap().to_owned()).collect();
         assert_eq!(names, [TOOL_NAME]);
         let first = first_message(&input);
@@ -525,7 +591,7 @@ mod tests {
 
     /// 台本の応答を順に返し、送られた要求の本文を記録する。
     async fn run_script(settings: &ConnectionSettings, script: Vec<Value>) -> (Result<RawProposal, String>, Vec<Value>) {
-        let input = ProposalInput { prompt: "p".into(), images: Vec::new(), visual: None };
+        let input = ProposalInput { prompt: "p".into(), images: Vec::new(), visual: None, label: String::new() };
         let sent = std::sync::Mutex::new(Vec::new());
         let mut replies = script.into_iter();
         let result = converse(settings, &input, "m", |body| {
@@ -572,6 +638,19 @@ mod tests {
         assert_eq!(results[0]["tool_use_id"], "t1");
         assert_eq!(sent[2]["messages"][4]["content"][0]["is_error"], true);
         assert_eq!(sent[0]["output_config"]["effort"], "low");
+    }
+
+    #[test]
+    fn usage_is_summed_per_file() {
+        let mut usage = Usage::new("f1", "global.anthropic.claude-opus-5-5");
+        usage.add(&json!({"input_tokens": 1200, "output_tokens": 80, "cache_read_input_tokens": 5}));
+        usage.add(&json!({"input_tokens": 3400, "output_tokens": 20, "cache_creation_input_tokens": 7}));
+        usage.add(&Value::Null);
+        usage.outcome = "成功";
+        assert_eq!(
+            usage.summary(),
+            "Bedrock 使用量 f1: 結果=成功 モデル=global.anthropic.claude-opus-5-5 呼び出し=3 入力=4600 出力=100 キャッシュ作成=7 キャッシュ読込=5"
+        );
     }
 
     #[tokio::test]
