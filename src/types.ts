@@ -7,6 +7,28 @@ export interface BedrockSettings {
   region: string;
   modelIds: string[];
   smallFastModelId: string;
+  /** 1 ドルあたりの円（既定 160） */
+  usdJpy: number;
+  /** 単価の上書き（初期値と同じものは持たない） */
+  prices: ModelPrice[];
+}
+
+/** モデルの単価（100 万トークンあたり、ドル） */
+export interface ModelPrice {
+  modelId: string;
+  inputUsd: number;
+  outputUsd: number;
+}
+
+/** Bedrock のトークン使用量。usd は概算のドル額で、単価が分からないモデルは null。 */
+export interface TokenUsage {
+  model: string;
+  calls: number;
+  inputTokens: number;
+  outputTokens: number;
+  cacheWriteTokens: number;
+  cacheReadTokens: number;
+  usd: number | null;
 }
 
 export interface ModelDefault {
@@ -125,8 +147,8 @@ export interface Proposal {
 export type FileProgress =
   | { status: "extracting"; fileId: string }
   | { status: "waiting"; fileId: string }
-  | { status: "proposed"; fileId: string; proposal: Proposal; content: ExtractedContent }
-  | { status: "failed"; fileId: string; message: string };
+  | { status: "proposed"; fileId: string; proposal: Proposal; content: ExtractedContent; usage: TokenUsage | null }
+  | { status: "failed"; fileId: string; message: string; usage: TokenUsage | null };
 
 export interface RenameRequest {
   fileId: string;

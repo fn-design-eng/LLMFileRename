@@ -1,6 +1,7 @@
 import type { ReactNode } from "react";
 import { describeIssue, type NameIssue } from "../filename";
 import { KIND_LABEL, STATUS_LABEL, type Row } from "../rows";
+import { usageLine } from "../usage";
 import { formatSize } from "./ui";
 
 function Group(props: { title: string; wide?: boolean; children: ReactNode }) {
@@ -19,6 +20,7 @@ export default function DetailPane(props: {
   row: Row | null;
   issues: NameIssue[] | undefined;
   selectedCount: number;
+  usdJpy: number;
 }) {
   const { row: r, issues } = props;
   if (!r) {
@@ -61,13 +63,18 @@ export default function DetailPane(props: {
         </Group>
 
         <Group title="モデル / 推論強度">
-          {r.proposal ? (
-            <dl className="kv">
-              <dt>モデル</dt>
-              <dd className="break">{r.proposal.model ?? "不明"}</dd>
-              <dt>推論強度</dt>
-              <dd>{r.proposal.effort ?? "不明"}</dd>
-            </dl>
+          {r.proposal || r.usage ? (
+            <>
+              {r.proposal && (
+                <dl className="kv">
+                  <dt>モデル</dt>
+                  <dd className="break">{r.proposal.model ?? "不明"}</dd>
+                  <dt>推論強度</dt>
+                  <dd>{r.proposal.effort ?? "不明"}</dd>
+                </dl>
+              )}
+              {r.usage && <p>使用トークン: {usageLine(r.usage, props.usdJpy)}</p>}
+            </>
           ) : (
             NONE
           )}

@@ -8,6 +8,7 @@ import type {
   FileProgress,
   FinishedEvent,
   CachedCatalog,
+  ModelPrice,
   RenameBatch,
   RenameOutcome,
   RenameRequest,
@@ -37,6 +38,7 @@ export const api = {
     invoke<ConnectionCheck>("check_connection", { settings }),
   loadModels: (settings: ConnectionSettings) => invoke<CachedCatalog>("load_models", { settings }),
   cachedModels: (settings: ConnectionSettings) => invoke<CachedCatalog | null>("cached_models", { settings }),
+  defaultPrices: (modelIds: string[]) => invoke<(ModelPrice | null)[]>("default_prices", { modelIds }),
   addPaths: (paths: string[], recursive: boolean) =>
     invoke<FileEntry[]>("add_paths", { paths, recursive }),
   startProposals: (files: FileEntry[], reserved: RenameRequest[], preset: RulePreset, settings: ConnectionSettings) =>

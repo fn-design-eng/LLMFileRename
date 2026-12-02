@@ -16,7 +16,7 @@ use std::{
 
 use model::{
     ConnectionCheck, ConnectionSettings, ExtractedContent, FileEntry, FileKind, FileProgress,
-    ModelCatalog, Proposal, RenameBatch, RenameOutcome, RenameRequest, RulePreset,
+    ModelCatalog, Proposal, RenameBatch, RenameOutcome, RenameRequest, RulePreset, TokenUsage,
 };
 use serde::Serialize;
 use settings::{PresetFile, Store};
@@ -119,6 +119,12 @@ async fn check_connection(settings: ConnectionSettings) -> ConnectionCheck {
 async fn load_models(settings: ConnectionSettings, state: State<'_, AppState>) -> Result<settings::CachedCatalog, String> {
     let catalog: ModelCatalog = llm::load_models(&settings).await?;
     state.store.save_catalog(&settings, &catalog)
+}
+
+/// Bedrock のモデル ID ごとの単価の初期値（100 万トークンあたりのドル）。
+#[tauri::command]
+fn default_prices(model_ids: Vec<String>) -> Vec<Option<model::ModelPrice>> {
+    llm::default_prices(&model_ids)
 }
 
 /// 前回取得したモデル一覧（無ければ null）。
@@ -270,7 +276,7 @@ fn cancel_proposals(state: State<'_, AppState>) {
 }
 
 fn emit(app: &AppHandle, progress: FileProgress) {
-    if let FileProgress::Failed { file_id, message } = &progress {
+    if let FileProgress::Failed { file_id, message, .. } = &progress {
         // LLM の返答（ファイルの中身を含みうる）はログに残さない
         let message = message.split(llm::REPLY_MARK).next().unwrap_or_default();
         log_line(&format!("失敗 {file_id}: {message}"));
@@ -304,7 +310,7 @@ async fn run_proposals(
     let check = llm::check_connection(&settings).await;
     if !check.ok {
         for file in &files {
-            emit(&app, FileProgress::Failed { file_id: file.id.clone(), message: check.message.clone() });
+            emit(&app, FileProgress::Failed { file_id: file.id.clone(), message: check.message.clone(), usage: None });
         }
         return;
     }
@@ -353,7 +359,7 @@ async fn worker(
     loop {
         let Some(file) = queue.lock().unwrap().pop_front() else { break };
         if cancel.is_cancelled() {
-            emit(&app, FileProgress::Failed { file_id: file.id.clone(), message: "中止しました。".into() });
+            emit(&app, FileProgress::Failed { file_id: file.id.clone(), message: "中止しました。".into(), usage: None });
             continue;
         }
         emit(&app, FileProgress::Extracting { file_id: file.id.clone() });
@@ -366,13 +372,13 @@ async fn worker(
         let content = match extract_file(&file, options).await {
             Ok(content) => content,
             Err(message) => {
-                emit(&app, FileProgress::Failed { file_id: file.id.clone(), message });
+                emit(&app, FileProgress::Failed { file_id: file.id.clone(), message, usage: None });
                 continue;
             }
         };
         // 取り出しの間に中止された場合は、LLM を起動しない。
         if cancel.is_cancelled() {
-            emit(&app, FileProgress::Failed { file_id: file.id.clone(), message: "中止しました。".into() });
+            emit(&app, FileProgress::Failed { file_id: file.id.clone(), message: "中止しました。".into(), usage: None });
             continue;
         }
         // 画像を見るツールの元。聞き直しでも同じものを使い、呼び出し回数をファイル単位で数える。
@@ -388,18 +394,20 @@ async fn worker(
                 Ok(started) => agent = Some(started),
                 Err(message) => {
                     fail_rest_if_setting_error(&app, &queue, &message);
-                    emit(&app, FileProgress::Failed { file_id: file.id.clone(), message });
+                    emit(&app, FileProgress::Failed { file_id: file.id.clone(), message, usage: None });
                     continue;
                 }
             }
         }
         let names = registry.lock().unwrap().folder_names(&file);
         let first = ask_stem(agent.as_mut().expect("起動済み"), preset, &file, &content, &names, visual.clone(), &cancel).await;
+        // トークン使用量（Bedrock だけ）。聞き直しの分も足して、このファイルの分として画面に送る。
+        let mut usage = TokenUsage::merge(None, agent.as_mut().and_then(llm::Agent::take_usage));
         let (raw, stem) = match first {
             Ok(pair) => pair,
             Err(message) => {
                 fail_rest_if_setting_error(&app, &queue, &message);
-                emit(&app, FileProgress::Failed { file_id: file.id.clone(), message });
+                emit(&app, FileProgress::Failed { file_id: file.id.clone(), message, usage });
                 // タイムアウトや中止の後は状態が不確かなので、次のファイルでは起動し直す。
                 if let Some(old) = agent.take() {
                     old.shutdown().await;
@@ -414,6 +422,7 @@ async fn worker(
             let mut names = registry.lock().unwrap().folder_names(&file);
             names.rejected = Some(chosen.1.clone());
             let retry = ask_stem(agent.as_mut().expect("起動済み"), preset, &file, &content, &names, visual.clone(), &cancel).await;
+            usage = TokenUsage::merge(usage, agent.as_mut().and_then(llm::Agent::take_usage));
             let mut resolved = false;
             match retry {
                 Ok((raw2, stem2)) => {
@@ -433,7 +442,7 @@ async fn worker(
             }
             // 聞き直しの間に中止された場合は、連番の命名案を作らずに中止で終える。
             if !resolved && cancel.is_cancelled() {
-                emit(&app, FileProgress::Failed { file_id: file.id.clone(), message: "中止しました。".into() });
+                emit(&app, FileProgress::Failed { file_id: file.id.clone(), message: "中止しました。".into(), usage });
                 continue;
             }
             if !resolved {
@@ -442,6 +451,7 @@ async fn worker(
                     emit(&app, FileProgress::Failed {
                         file_id: file.id.clone(),
                         message: "同じフォルダに同じ名前があり、最大文字数の中で連番を付けられません。ルールの最大文字数を増やすか、名前を手で付けてください。".into(),
+                        usage,
                     });
                     continue;
                 };
@@ -459,7 +469,7 @@ async fn worker(
             model: raw.model.or_else(|| settings.model.clone()),
             effort: raw.effort.or_else(|| settings.effort.clone()),
         };
-        emit(&app, FileProgress::Proposed { file_id: file.id.clone(), proposal, content });
+        emit(&app, FileProgress::Proposed { file_id: file.id.clone(), proposal, content, usage });
     }
     if let Some(agent) = agent {
         agent.shutdown().await;
@@ -506,7 +516,7 @@ fn fail_rest_if_setting_error(app: &AppHandle, queue: &Mutex<VecDeque<FileEntry>
     }
     let rest: Vec<FileEntry> = queue.lock().unwrap().drain(..).collect();
     for file in rest {
-        emit(app, FileProgress::Failed { file_id: file.id, message: message.to_owned() });
+        emit(app, FileProgress::Failed { file_id: file.id, message: message.to_owned(), usage: None });
     }
 }
 
@@ -663,6 +673,7 @@ fn main() {
             check_connection,
             load_models,
             cached_models,
+            default_prices,
             add_paths,
             start_proposals,
             cancel_proposals,

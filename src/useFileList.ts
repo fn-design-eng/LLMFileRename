@@ -16,6 +16,7 @@ import {
 import type { ConnectionSettings, FileEntry, FileProgress, RenameOutcome, RulePreset } from "./types";
 import type { MessageSpec } from "./components/Dialog";
 import { baseName } from "./components/ui";
+import { EMPTY_RUN_USAGE, addUsage, type RunUsage } from "./usage";
 
 interface Options {
   settings: ConnectionSettings;
@@ -51,6 +52,8 @@ export function useFileList(opts: Options) {
   const [running, setRunning] = useState(false);
   const [busy, setBusy] = useState(false);
   const [dragOver, setDragOver] = useState(false);
+  // 今回の実行（命名案の作成）の Bedrock 使用量の合計
+  const [runUsage, setRunUsage] = useState<RunUsage>(EMPTY_RUN_USAGE);
 
   const rowsRef = useRef(rows);
   rowsRef.current = rows;
@@ -143,6 +146,10 @@ export function useFileList(opts: Options) {
 
     keep(
       onProgress((p: FileProgress) => {
+        if ((p.status === "proposed" || p.status === "failed") && p.usage) {
+          const u = p.usage;
+          setRunUsage((t) => addUsage(t, u));
+        }
         setRows((prev) =>
           prev.map((r) => {
             if (r.file.id !== p.fileId) return r;
@@ -160,9 +167,10 @@ export function useFileList(opts: Options) {
                   newName: p.proposal.newName,
                   checked: true,
                   message: undefined,
+                  usage: p.usage,
                 };
               case "failed":
-                return { ...r, status: "failed", message: p.message, checked: false };
+                return { ...r, status: "failed", message: p.message, checked: false, usage: p.usage };
             }
           }),
         );
@@ -219,10 +227,11 @@ export function useFileList(opts: Options) {
       setRows((prev) =>
         prev.map((r) =>
           tids.has(r.file.id)
-            ? { ...r, status: "queued", checked: false, newName: "", proposal: undefined, content: undefined, message: undefined }
+            ? { ...r, status: "queued", checked: false, newName: "", proposal: undefined, content: undefined, message: undefined, usage: undefined }
             : r,
         ),
       );
+      setRunUsage(EMPTY_RUN_USAGE);
       setRunning(true);
       try {
         // 今回は作り直さない行の命名案は、同じフォルダで重ならないよう使用済みとして渡す
@@ -392,6 +401,7 @@ export function useFileList(opts: Options) {
     running,
     busy,
     dragOver,
+    runUsage,
     pickFiles,
     pickFolders,
     start,

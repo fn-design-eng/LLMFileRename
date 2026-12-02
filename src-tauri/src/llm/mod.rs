@@ -11,13 +11,14 @@ mod codexhome;
 mod login;
 mod mcp;
 mod models;
+mod pricing;
 
 use std::time::Duration;
 
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 
-use crate::model::{ConnectionCheck, ConnectionSettings, ModelCatalog, Provider};
+use crate::model::{ConnectionCheck, ConnectionSettings, ModelCatalog, ModelPrice, Provider, TokenUsage};
 
 pub use acp::Launch;
 pub use mcp::{PAGE_TOOL, REGION_TOOL};
@@ -90,6 +91,11 @@ pub fn refresh_cached_catalog(provider: Provider, catalog: &mut ModelCatalog) {
     }
 }
 
+/// モデル ID ごとの単価の初期値（設定画面の欄に薄く出す）。分からないモデルは None。
+pub fn default_prices(model_ids: &[String]) -> Vec<Option<ModelPrice>> {
+    model_ids.iter().map(|id| pricing::default_price(id)).collect()
+}
+
 /// 起動前の関門: サブスク（または設定済みの Bedrock）でなければ起動しない。
 async fn ensure_login(settings: &ConnectionSettings, launch: &Launch) -> Result<(), String> {
     if !launch.check_login {
@@ -108,6 +114,8 @@ pub struct Agent {
     settings: ConnectionSettings,
     launch: Launch,
     connection: Option<Connection>,
+    /// 直前の `propose` のトークン使用量（Bedrock だけ）。
+    last_usage: Option<TokenUsage>,
 }
 
 impl Agent {
@@ -121,20 +129,28 @@ impl Agent {
             // Bedrock は Rust から直接呼ぶ（アダプターは起動しない）。
             login::validate_bedrock(settings)?;
             ensure_login(settings, &launch).await?;
-            return Ok(Agent { settings: settings.clone(), launch, connection: None });
+            return Ok(Agent { settings: settings.clone(), launch, connection: None, last_usage: None });
         }
         ensure_login(settings, &launch).await?;
         let connection = Connection::spawn(settings, &launch).await?;
-        Ok(Agent { settings: settings.clone(), launch, connection: Some(connection) })
+        Ok(Agent { settings: settings.clone(), launch, connection: Some(connection), last_usage: None })
     }
 
     /// 1 ファイル分。新しいセッションを開き、専用の MCP サーバーを渡して、
     /// `propose_filename` が呼ばれるのを待つ（Bedrock は直接呼んでツールの往復を行う）。
     pub async fn propose(&mut self, input: ProposalInput, cancel: &CancellationToken) -> Result<RawProposal, String> {
         let limit = Duration::from_secs(self.settings.timeout_secs.max(1));
+        self.last_usage = None;
         let outcome = if self.settings.provider == Provider::ClaudeBedrock {
             let settings = self.settings.clone();
-            guard(cancel, limit, bedrock::propose(&settings, &input)).await
+            let shared = std::sync::Arc::new(std::sync::Mutex::new(TokenUsage::default()));
+            let outcome = guard(cancel, limit, bedrock::propose(&settings, &input, shared.clone())).await;
+            // 失敗・中止・制限時間切れでも、それまでに使った分を残す。
+            let usage = shared.lock().map(|u| u.clone()).unwrap_or_default();
+            if usage.calls > 0 {
+                self.last_usage = Some(usage);
+            }
+            outcome
         } else {
             let endpoint = ProposalEndpoint::start(input.visual.clone()).await?;
             guard(cancel, limit, self.run(&endpoint, &input)).await
@@ -159,6 +175,11 @@ impl Agent {
                 Err(format!("制限時間（{}秒）内に命名案が得られませんでした。", limit.as_secs()))
             }
         }
+    }
+
+    /// 直前の `propose` のトークン使用量を受け取る（Bedrock 以外は None）。
+    pub fn take_usage(&mut self) -> Option<TokenUsage> {
+        self.last_usage.take()
     }
 
     async fn discard(&mut self) {
