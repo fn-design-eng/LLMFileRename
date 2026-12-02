@@ -112,7 +112,13 @@ pub(crate) fn codex_catalog(result: &Value) -> ModelCatalog {
     ModelCatalog { models, default_model }
 }
 
-/// Bedrock: 設定のモデル ID 一覧から作る。推論強度はモデルごとに異なるため選択肢を出さない。
+/// Bedrock で選べる推論強度。
+pub(crate) fn bedrock_efforts() -> Vec<String> {
+    super::bedrock::EFFORTS.iter().map(|e| (*e).to_owned()).collect()
+}
+
+/// Bedrock: 設定のモデル ID 一覧から作る。推論強度は全モデルに同じ選択肢を付ける
+/// （モデルが対応していない値を選ぶと、Bedrock のエラーとして案内する）。
 pub(crate) fn bedrock_catalog(settings: &ConnectionSettings) -> ModelCatalog {
     let models: Vec<ModelChoice> = settings
         .bedrock
@@ -124,7 +130,7 @@ pub(crate) fn bedrock_catalog(settings: &ConnectionSettings) -> ModelCatalog {
             id: id.to_owned(),
             name: id.to_owned(),
             description: String::new(),
-            efforts: Vec::new(),
+            efforts: bedrock_efforts(),
         })
         .collect();
     let default_model = models.first().map(|m| m.id.clone());
@@ -190,5 +196,6 @@ mod tests {
         let catalog = bedrock_catalog(&settings);
         assert_eq!(catalog.models.len(), 2);
         assert_eq!(catalog.default_model.as_deref(), Some("m1"));
+        assert_eq!(catalog.models[0].efforts, ["low", "medium", "high", "xhigh", "max"]);
     }
 }

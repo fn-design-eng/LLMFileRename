@@ -112,18 +112,35 @@ impl ProposalServer {
 }
 
 impl ProposalServer {
-    /// `view_page`・`view_region`。回数はファイル単位で数える（聞き直しでも増えない）。
     async fn view(&self, tool: &str, arguments: serde_json::Map<String, Value>) -> CallToolResult {
-        let Some(source) = self.visual.clone() else {
-            return CallToolResult::error(vec![ContentBlock::text("Unknown tool.")]);
+        match view_image(self.visual.clone(), tool, arguments).await {
+            Ok(view) => CallToolResult::success(vec![
+                ContentBlock::text(view.description),
+                ContentBlock::image(base64::engine::general_purpose::STANDARD.encode(&view.png), "image/png"),
+            ]),
+            Err(error) => CallToolResult::error(vec![ContentBlock::text(error)]),
+        }
+    }
+}
+
+/// `view_page`・`view_region` の中身（MCP と Bedrock 直結で共通）。回数はファイル単位で数える（聞き直しでも増えない）。
+/// エラー文は LLM に返す。
+pub(crate) async fn view_image(
+    visual: Option<Arc<VisualSource>>,
+    tool: &str,
+    arguments: serde_json::Map<String, Value>,
+) -> Result<crate::extract::View, String> {
+    {
+        let Some(source) = visual else {
+            return Err("Unknown tool.".into());
         };
         if tool == PAGE_TOOL && !source.is_pdf() {
-            return CallToolResult::error(vec![ContentBlock::text("Unknown tool.")]);
+            return Err("Unknown tool.".into());
         }
         if !source.take_call() {
-            return CallToolResult::error(vec![ContentBlock::text(format!(
+            return Err(format!(
                 "view_page and view_region can be used at most {MAX_VIEW_CALLS} times in total. Decide the name now and call propose_filename."
-            ))]);
+            ));
         }
         let number = |key: &str| arguments.get(key).and_then(Value::as_f64).unwrap_or(f64::NAN);
         let page = arguments
@@ -143,18 +160,53 @@ impl ProposalServer {
         })
         .await;
         match made {
-            Ok(Ok(view)) => CallToolResult::success(vec![
-                ContentBlock::text(view.description),
-                ContentBlock::image(base64::engine::general_purpose::STANDARD.encode(&view.png), "image/png"),
-            ]),
-            Ok(Err(error)) => CallToolResult::error(vec![ContentBlock::text(error)]),
-            Err(error) => CallToolResult::error(vec![ContentBlock::text(error.to_string())]),
+            Ok(result) => result.map_err(|error| error.to_string()),
+            Err(error) => Err(error.to_string()),
         }
     }
 }
 
+/// `propose_filename` の説明と入力の形。
+pub(crate) const PROPOSE_DESCRIPTION: &str = "Register the proposed file name for the current file. Call this exactly once.";
+
+pub(crate) fn propose_schema() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "reason", "confidence"],
+        "properties": {
+            "name": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": MAX_NAME_CHARS,
+                "description": "Proposed file name WITHOUT the extension."
+            },
+            "reason": {
+                "type": "string",
+                "description": "Short explanation of why this name was chosen, based only on the provided content."
+            },
+            "confidence": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 1,
+                "description": "How sure you are, from 0 to 1."
+            }
+        }
+    })
+}
+
 /// 画像を見るツールの定義（PDF では `view_page` と、ページを指定する `view_region`）。
 fn view_tools(pdf: bool) -> Vec<Tool> {
+    view_tool_specs(pdf)
+        .into_iter()
+        .map(|(name, description, schema)| {
+            Tool::new(name, description, Arc::new(schema.as_object().expect("object schema").clone()))
+        })
+        .collect()
+}
+
+/// 画像を見るツールの（名前, 説明, 入力の形）。MCP と Bedrock 直結で共通。
+pub(crate) fn view_tool_specs(pdf: bool) -> Vec<(&'static str, &'static str, Value)> {
     let fraction = |what: &str| json!({"type": "number", "minimum": 0, "maximum": 1, "description": what});
     let target = if pdf { "page" } else { "image" };
     let mut properties = serde_json::Map::new();
@@ -181,13 +233,13 @@ fn view_tools(pdf: bool) -> Vec<Tool> {
             "required": ["page"],
             "properties": {"page": {"type": "integer", "minimum": 1, "description": "Page number (1-based)."}}
         });
-        tools.push(Tool::new(
+        tools.push((
             PAGE_TOOL,
             "Return one page of the PDF as an image. Use only when the extracted text is not enough to decide the name (for example a title block, stamps, or layout that the text does not show).",
-            Arc::new(page_schema.as_object().expect("object schema").clone()),
+            page_schema,
         ));
     }
-    tools.push(Tool::new(REGION_TOOL, region_text, Arc::new(region_schema.as_object().expect("object schema").clone())));
+    tools.push((REGION_TOOL, region_text, region_schema));
     tools
 }
 
@@ -202,33 +254,10 @@ impl ServerHandler for ProposalServer {
         _: Option<PaginatedRequestParams>,
         _: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
-        let schema = json!({
-            "type": "object",
-            "additionalProperties": false,
-            "required": ["name", "reason", "confidence"],
-            "properties": {
-                "name": {
-                    "type": "string",
-                    "minLength": 1,
-                    "maxLength": MAX_NAME_CHARS,
-                    "description": "Proposed file name WITHOUT the extension."
-                },
-                "reason": {
-                    "type": "string",
-                    "description": "Short explanation of why this name was chosen, based only on the provided content."
-                },
-                "confidence": {
-                    "type": "number",
-                    "minimum": 0,
-                    "maximum": 1,
-                    "description": "How sure you are, from 0 to 1."
-                }
-            }
-        });
         let tool = Tool::new(
             TOOL_NAME,
-            "Register the proposed file name for the current file. Call this exactly once.",
-            Arc::new(schema.as_object().expect("object schema").clone()),
+            PROPOSE_DESCRIPTION,
+            Arc::new(propose_schema().as_object().expect("object schema").clone()),
         );
         let mut tools = vec![tool];
         if let Some(source) = &self.visual {

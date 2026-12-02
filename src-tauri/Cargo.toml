@@ -1,6 +1,6 @@
 [package]
 name = "llm-file-rename"
-version = "0.0.1-dev11"
+version = "0.0.1-dev12"
 description = "LLMでファイルの中身を読み取り、ルールに沿ってファイル名を付け直すアプリ"
 license = "MIT"
 edition = "2021"
@@ -25,6 +25,12 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 axum = "0.8"
 rmcp = { version = "3.12", features = ["transport-streamable-http-server"] }
 base64 = "0.22"
+
+# Amazon Bedrock 直結（InvokeModel）。TLS は Windows 標準（schannel）、署名は AWS 公式の SigV4。
+reqwest = { version = "0.13", default-features = false, features = ["native-tls", "http2", "system-proxy"] }
+aws-sigv4 = "1"
+aws-credential-types = "1"
+percent-encoding = "2"
 
 # 中身の取り出し
 pdfium-render = { version = "=0.8.37", features = ["sync"] }

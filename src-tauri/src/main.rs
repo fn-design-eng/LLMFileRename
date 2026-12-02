@@ -124,7 +124,9 @@ async fn load_models(settings: ConnectionSettings, state: State<'_, AppState>) -
 /// 前回取得したモデル一覧（無ければ null）。
 #[tauri::command]
 fn cached_models(settings: ConnectionSettings, state: State<'_, AppState>) -> Option<settings::CachedCatalog> {
-    state.store.cached_catalog(&settings)
+    let mut cached = state.store.cached_catalog(&settings)?;
+    llm::refresh_cached_catalog(settings.provider, &mut cached.catalog);
+    Some(cached)
 }
 
 // ---------------------------------------------------------------------------

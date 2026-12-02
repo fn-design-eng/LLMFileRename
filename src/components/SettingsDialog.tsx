@@ -8,9 +8,17 @@ import { PROVIDER_LABELS, effortsFor } from "./ui";
 const PROVIDERS: Provider[] = ["claudeSubscription", "claudeBedrock", "chatGptSubscription"];
 const PROVIDER_HINT: Record<Provider, string> = {
   claudeSubscription: "Claude Code に claude.ai のアカウントでサインインしている必要があります（API 料金は発生しません）。",
-  claudeBedrock: "AWS SSO プロファイルで Amazon Bedrock を使います。AWS の利用料金が発生します。",
+  claudeBedrock: "AWS CLI のプロファイル（SSO など）の認証で Amazon Bedrock を直接呼び出します（AWS CLI v2 が必要）。AWS の利用料金が発生します。",
   chatGptSubscription: "Codex CLI に ChatGPT アカウントでサインインしている必要があります（API キーでは使えません）。",
 };
+
+/** モデル ID 欄の文字を、1 行 1 つの一覧にする（空行・前後の空白は除く）。 */
+function parseModelIds(text: string): string[] {
+  return text
+    .split(/\r?\n/)
+    .map((x) => x.trim())
+    .filter(Boolean);
+}
 
 function NumRow(props: {
   id: string;
@@ -67,6 +75,8 @@ export default function SettingsDialog(props: Props) {
   const [loadingModels, setLoadingModels] = useState<PerProvider<boolean>>(OFF);
   const [saving, setSaving] = useState(false);
   const [status, setStatus] = useState<string | null>(null);
+  // モデル ID 欄は入力中の文字をそのまま持つ（毎回整形すると、行末の改行が消えて次の行を入力できない）。
+  const [modelIdsText, setModelIdsText] = useState(props.settings.bedrock.modelIds.join("\n"));
 
   // 保存済みのモデル一覧を読み込む。Bedrock はプロファイル／リージョンが変わったら（入力が落ち着いてから）読み直す。
   const { profile, region } = settings.bedrock;
@@ -219,13 +229,14 @@ export default function SettingsDialog(props: Props) {
                     <textarea
                       id="b-models"
                       className="textarea mono"
-                      value={settings.bedrock.modelIds.join("\n")}
-                      onChange={(e) => setBedrock({ modelIds: e.target.value.split(/\r?\n/).map((x) => x.trim()).filter(Boolean) })}
+                      value={modelIdsText}
+                      onChange={(e) => {
+                        setModelIdsText(e.target.value);
+                        setBedrock({ modelIds: parseModelIds(e.target.value) });
+                      }}
                     />
                     <div className="hint">1 行に 1 つ。推論プロファイル ID や ARN も指定できます。</div>
                   </div>
-                  <label htmlFor="b-small">補助モデル ID</label>
-                  <input id="b-small" className="input mono" value={settings.bedrock.smallFastModelId} onChange={(e) => setBedrock({ smallFastModelId: e.target.value })} />
                 </div>
               )}
               <div className="btn-row">

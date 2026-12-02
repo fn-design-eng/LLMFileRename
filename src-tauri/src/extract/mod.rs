@@ -11,7 +11,7 @@ mod pdf;
 mod text;
 mod visual;
 
-pub use visual::{visual_source, VisualSource, MAX_VIEW_CALLS};
+pub use visual::{visual_source, View, VisualSource, MAX_VIEW_CALLS};
 
 use std::path::{Path, PathBuf};
 

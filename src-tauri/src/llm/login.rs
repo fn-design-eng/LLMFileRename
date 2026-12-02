@@ -84,13 +84,20 @@ struct CliOutput {
     text: String,
 }
 
+/// CLI の結果。標準出力と標準エラーを分けて持つ（標準出力に秘密の値が入るコマンドがあるため）。
+pub(crate) struct RawOutput {
+    pub success: bool,
+    pub stdout: String,
+    pub stderr: String,
+}
+
 /// `cmd /c <program> <args>` で CLI を実行する（`.cmd` 形式の導入でも動くように）。
-async fn run_cli(
+pub(crate) async fn run_cli_raw<V: AsRef<std::ffi::OsStr>>(
     program: &str,
     args: &[&str],
     removed_env: &[&str],
-    set_env: &[(&str, &std::path::Path)],
-) -> Result<CliOutput, String> {
+    set_env: &[(&str, V)],
+) -> Result<RawOutput, String> {
     let mut command = Command::new("cmd.exe");
     hide_console(&mut command);
     command.args(["/d", "/c", program]).args(args);
@@ -112,10 +119,22 @@ async fn run_cli(
     .await
     .map_err(|_| format!("`{program}` の応答がありませんでした（{}秒）。", CHECK_TIMEOUT.as_secs()))?
     .map_err(|error| format!("`{program}` を実行できません ({error})"))?;
-    let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
-    text.push('\n');
-    text.push_str(&String::from_utf8_lossy(&output.stderr));
-    Ok(CliOutput { success: output.status.success(), text })
+    Ok(RawOutput {
+        success: output.status.success(),
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+    })
+}
+
+async fn run_cli(
+    program: &str,
+    args: &[&str],
+    removed_env: &[&str],
+    set_env: &[(&str, &std::path::Path)],
+) -> Result<CliOutput, String> {
+    let output = run_cli_raw(program, args, removed_env, set_env).await?;
+    Ok(CliOutput { success: output.success, text: format!("{}
+{}", output.stdout, output.stderr) })
 }
 
 pub async fn check(settings: &ConnectionSettings) -> ConnectionCheck {
@@ -208,6 +227,9 @@ pub(crate) fn validate_bedrock(settings: &ConnectionSettings) -> Result<(), Stri
     if bedrock.region.trim().is_empty() {
         return Err("AWS リージョンを入力してください。".into());
     }
+    if !super::bedrock::valid_region(bedrock.region.trim()) {
+        return Err(format!("AWS リージョン「{}」の書き方が正しくありません（例: ap-northeast-1）。", bedrock.region));
+    }
     if bedrock.model_ids.iter().all(|id| id.trim().is_empty()) && settings.model.is_none() {
         return Err("Bedrock のモデル ID を 1 つ以上登録してください。".into());
     }
@@ -218,32 +240,11 @@ async fn check_bedrock(settings: &ConnectionSettings) -> ConnectionCheck {
     if let Err(message) = validate_bedrock(settings) {
         return ng(message);
     }
-    let bedrock = &settings.bedrock;
-    let result = run_cli(
-        "aws",
-        &["sts", "get-caller-identity", "--profile", &bedrock.profile, "--region", &bedrock.region, "--output", "json"],
-        AWS_REMOVED_ENV,
-        &[],
-    )
-    .await;
-    match result {
-        Ok(output) if output.success => ok(format!("AWS プロファイル「{}」で認証できました。", bedrock.profile)),
-        Ok(output) => {
-            let lower = output.text.to_ascii_lowercase();
-            if lower.contains("is not recognized") || lower.contains("not found") && lower.contains("aws") {
-                ok("設定値を確認しました（AWS CLI が見つからないため、ログイン状態は確認していません）。")
-            } else if lower.contains("sso") || lower.contains("expired") || lower.contains("token") {
-                ng(format!(
-                    "AWS SSO のログインが必要です。ターミナルで `aws sso login --profile {}` を実行してください。",
-                    bedrock.profile
-                ))
-            } else if lower.contains("could not be found") || lower.contains("profile") {
-                ng(format!("AWS プロファイル「{}」が見つかりません。設定を確認してください。", bedrock.profile))
-            } else {
-                ng("AWS の認証を確認できませんでした。プロファイルとログイン状態を確認してください。")
-            }
-        }
-        Err(error) => ng(error),
+    // 命名と同じ経路（AWS CLI でプロファイルの認証情報を取り出す）で確かめる。
+    let profile = &settings.bedrock.profile;
+    match super::bedrock::credentials(profile, false).await {
+        Ok(_) => ok(format!("AWS プロファイル「{profile}」の認証情報を取得できました。")),
+        Err(message) => ng(message),
     }
 }
 
