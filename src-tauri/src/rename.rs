@@ -57,28 +57,10 @@ fn path_key(path: &Path) -> String {
     path.to_string_lossy().to_lowercase()
 }
 
-/// 名前を変える。変更先に既にファイルがあれば上書きせずに失敗する
-/// （`fs::rename` は Windows でも既存のファイルを置き換えてしまうため使わない）。
-#[cfg(windows)]
-pub fn rename_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn MoveFileExW(existing: *const u16, new: *const u16, flags: u32) -> i32;
-    }
-    let wide = |p: &Path| p.as_os_str().encode_wide().chain(Some(0)).collect::<Vec<u16>>();
-    let (from, to) = (wide(from), wide(to));
-    // flags = 0: MOVEFILE_REPLACE_EXISTING を付けない（同じボリューム内の名前の変更だけ）。
-    // SAFETY: どちらも NUL 終端の UTF-16 文字列で、呼び出しの間は有効。
-    if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) } != 0 {
-        Ok(())
-    } else {
-        Err(std::io::Error::last_os_error())
-    }
-}
-
+/// 名前を変える。変更先に既にファイルがあれば上書きせずに失敗する（Windows 以外用。
+/// Windows では `move_verified` がハンドルから直接、上書きせずに名前を変える）。
 #[cfg(not(windows))]
-pub fn rename_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
+fn rename_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
     if to.exists() {
         return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "exists"));
     }
@@ -87,16 +69,32 @@ pub fn rename_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
 
 /// ファイルの実体を表す値（ボリューム番号とファイル番号）。名前を変えても、中身を編集しても変わらない。
 /// 一覧に追加したファイルと、リネーム・取り消しのときのファイルが同じものかを確かめるのに使う。
+/// リンク（シンボリックリンクなど）は、リンクの先ではなくリンクそのものの値になる。
 #[cfg(windows)]
 pub fn file_key(path: &Path) -> Option<String> {
-    // std は読み取り・書き込み・削除の共有を許して開くので、ほかのアプリが開いていても読める。
-    let file = fs::File::open(path).ok()?;
-    handle_key(&file)
+    use std::os::windows::fs::OpenOptionsExt;
+    // ほかのアプリが開いていても読めるよう、すべて共有して開く。リンクの先はたどらない。
+    let file = fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .share_mode(SHARE_ALL)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .ok()?;
+    handle_info(&file).map(|(key, _)| key)
 }
 
-/// 開いたファイルの実体を表す値。
 #[cfg(windows)]
-fn handle_key(file: &fs::File) -> Option<String> {
+const FILE_READ_ATTRIBUTES: u32 = 0x80;
+#[cfg(windows)]
+const SHARE_ALL: u32 = 0x1 | 0x2 | 0x4; // 読み取り・書き込み・削除
+#[cfg(windows)]
+const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+#[cfg(windows)]
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+
+/// 開いたファイルの実体を表す値と、属性。
+#[cfg(windows)]
+fn handle_info(file: &fs::File) -> Option<(String, u32)> {
     use std::os::windows::io::AsRawHandle;
     #[repr(C)]
     #[derive(Default)]
@@ -119,7 +117,12 @@ fn handle_key(file: &fs::File) -> Option<String> {
     let mut info = ByHandleFileInformation::default();
     // SAFETY: 有効なハンドルと、関数が書き込む大きさの構造体を渡す。
     let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } != 0;
-    ok.then(|| format!("{:08x}-{:08x}{:08x}", info.volume_serial_number, info.file_index_high, info.file_index_low))
+    ok.then(|| {
+        (
+            format!("{:08x}-{:08x}{:08x}", info.volume_serial_number, info.file_index_high, info.file_index_low),
+            info.attributes,
+        )
+    })
 }
 
 #[cfg(not(windows))]
@@ -132,33 +135,46 @@ pub fn file_key(_path: &Path) -> Option<String> {
 enum MoveError {
     /// 記録した実体と、今そのパスにあるファイルが違う。
     Replaced,
+    /// リンク（シンボリックリンクなど）。リンク先の本物を動かさないよう、名前を変えない。
+    Link,
     Io(std::io::Error),
+}
+
+impl MoveError {
+    fn message(&self, replaced: &str) -> String {
+        match self {
+            MoveError::Replaced => replaced.to_owned(),
+            MoveError::Link => "リンク（シンボリックリンクなど）のため、名前を変えません。".into(),
+            MoveError::Io(error) => describe_io_error(error),
+        }
+    }
 }
 
 /// `from` を開き、そのファイルが記録した実体（`expected`）と同じことを確かめてから、
 /// 同じハンドルのまま `to` に名前を変える（上書きしない）。確かめてから変えるまでの間に
 /// 別のファイルに置き換えられても、そのファイルの名前は変えない。
-/// `expected` が無い（記録がない古い履歴）場合は確かめずに変える。
+/// `expected` が無い（記録がない古い履歴）場合は実体を確かめない。どちらの場合もリンクは変えない。
 #[cfg(windows)]
 fn move_verified(from: &Path, to: &Path, expected: Option<&str>) -> Result<(), MoveError> {
     use std::os::windows::{ffi::OsStrExt, fs::OpenOptionsExt, io::AsRawHandle};
-    let Some(expected) = expected else {
-        return rename_no_replace(from, to).map_err(MoveError::Io);
-    };
     #[link(name = "kernel32")]
     extern "system" {
         fn SetFileInformationByHandle(file: *mut std::ffi::c_void, class: i32, info: *const u8, size: u32) -> i32;
     }
     const DELETE: u32 = 0x0001_0000;
-    const FILE_READ_ATTRIBUTES: u32 = 0x80;
-    const SHARE_ALL: u32 = 0x1 | 0x2 | 0x4; // 読み取り・書き込み・削除
     const FILE_RENAME_INFO: i32 = 3;
+    // リンクの先はたどらずに開く（リンクなら、リンクそのものが開く）。
     let file = fs::OpenOptions::new()
         .access_mode(DELETE | FILE_READ_ATTRIBUTES)
         .share_mode(SHARE_ALL)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
         .open(from)
         .map_err(MoveError::Io)?;
-    if handle_key(&file).as_deref() != Some(expected) {
+    let (key, attributes) = handle_info(&file).ok_or_else(|| MoveError::Io(std::io::Error::last_os_error()))?;
+    if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(MoveError::Link);
+    }
+    if expected.is_some_and(|expected| key != expected) {
         return Err(MoveError::Replaced);
     }
     // FILE_RENAME_INFO: { ReplaceIfExists(4 バイト), RootDirectory(ポインター), FileNameLength(4), FileName[] }
@@ -186,6 +202,9 @@ fn move_verified(from: &Path, to: &Path, expected: Option<&str>) -> Result<(), M
 
 #[cfg(not(windows))]
 fn move_verified(from: &Path, to: &Path, expected: Option<&str>) -> Result<(), MoveError> {
+    if fs::symlink_metadata(from).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(MoveError::Link);
+    }
     if expected.is_some_and(|expected| file_key(from).as_deref() != Some(expected)) {
         return Err(MoveError::Replaced);
     }
@@ -204,9 +223,9 @@ fn temp_path(dir: &Path) -> PathBuf {
     dir.join(format!(".llmfr-{}.tmp", uuid::Uuid::new_v4().simple()))
 }
 
-/// 一時名から元の名前に戻す（上書きしない）。戻せなければ、一時名の場所を含めた説明と true を返す。
-fn restore(temp: &Path, original: &Path, error: String) -> (String, bool) {
-    match rename_no_replace(temp, original) {
+/// 一時名から元の名前に戻す（上書きしない・実体を確かめる）。戻せなければ、一時名の場所を含めた説明と true を返す。
+fn restore(temp: &Path, original: &Path, key: Option<&str>, error: String) -> (String, bool) {
+    match move_verified(temp, original, key) {
         Ok(()) => (error, false),
         Err(_) => (format!("{error}。ファイルは一時的な名前 {} のままです。", temp.display()), true),
     }
@@ -258,10 +277,9 @@ pub fn execute(requests: &[RenameRequest], preset_name: &str) -> (Option<RenameB
                 new_name: request.new_name.clone(),
                 file_key: request.file_key.clone(),
             }),
-            Err(MoveError::Replaced) => outcomes.push(fail(
-                "一覧に追加したときとは別のファイルに置き換わっています。一覧に追加し直してください。".into(),
+            Err(error) => outcomes.push(fail(
+                error.message("一覧に追加したときとは別のファイルに置き換わっています。一覧に追加し直してください。"),
             )),
-            Err(MoveError::Io(error)) => outcomes.push(fail(describe_io_error(&error))),
         }
     }
 
@@ -272,21 +290,23 @@ pub fn execute(requests: &[RenameRequest], preset_name: &str) -> (Option<RenameB
         let dir = item.temp.parent().expect("一時名はフォルダ内にある").to_path_buf();
         let from_text = item.from.to_string_lossy().into_owned();
         // 確かめてから変えるまでの間に同じ名前のファイルができた場合に備え、数回やり直す。
+        // 一時名のファイルも、実体を確かめてから変える（一時名の間に置き換えられても、そのファイルは動かさない）。
+        let key = item.file_key.as_deref();
         let mut target = unique_target(&dir, &item.new_name, &taken);
-        let mut result = rename_no_replace(&item.temp, &target);
+        let mut result = move_verified(&item.temp, &target, key);
         for _ in 0..4 {
-            if result.is_ok() || !target.exists() {
+            if !matches!(result, Err(MoveError::Io(_))) || !target.exists() {
                 break;
             }
             target = unique_target(&dir, &item.new_name, &taken);
-            result = rename_no_replace(&item.temp, &target);
+            result = move_verified(&item.temp, &target, key);
         }
         match result {
             Ok(()) => {
                 taken.insert(path_key(&target));
                 let to_text = target.to_string_lossy().into_owned();
                 let key = item.file_key.clone().or_else(|| file_key(&target));
-                pairs.push(RenamedPair { from: from_text.clone(), to: to_text.clone(), file_key: key });
+                pairs.push(RenamedPair { from: from_text.clone(), to: to_text.clone(), file_key: key, listed: None });
                 outcomes.push(RenameOutcome {
                     file_id: item.file_id,
                     from: from_text,
@@ -295,7 +315,8 @@ pub fn execute(requests: &[RenameRequest], preset_name: &str) -> (Option<RenameB
                 });
             }
             Err(error) => {
-                let (message, _) = restore(&item.temp, &item.from, describe_io_error(&error));
+                let message = error.message("一時名のファイルが別のファイルに置き換わっています");
+                let (message, _) = restore(&item.temp, &item.from, key, message);
                 outcomes.push(RenameOutcome {
                     file_id: item.file_id,
                     from: from_text,
@@ -320,21 +341,25 @@ pub fn execute(requests: &[RenameRequest], preset_name: &str) -> (Option<RenameB
 pub struct UndoReport {
     /// 戻せたものと戻せなかったもの（`from` は戻す前のパス）。
     pub outcomes: Vec<RenameOutcome>,
-    /// 戻せず、一時名のまま残ったもの（リネーム後のパス, 今の一時名のパス）。
+    /// 戻せず、一時名のまま残ったもの（履歴の `to`, 今の一時名のパス）。
     /// 履歴の `to` を一時名に書き換えておけば、原因を解消してから再び戻せる。
     pub moved: Vec<(String, String)>,
+    /// 戻せたもの（履歴の `to`）。履歴から外す。
+    pub restored: Vec<String>,
 }
 
 /// 一括処理を元に戻す。
 pub fn undo(batch: &RenameBatch) -> UndoReport {
+    // `from` は一覧に出ているパス（一時名に書き換えた履歴では、元のリネーム後のパス）。
     let outcome = |pair: &RenamedPair, error: Option<String>| RenameOutcome {
         file_id: String::new(),
-        from: pair.to.clone(),
+        from: pair.listed.clone().unwrap_or_else(|| pair.to.clone()),
         to: error.is_none().then(|| pair.from.clone()),
         error,
     };
     let mut outcomes = Vec::new();
     let mut moved = Vec::new();
+    let mut restored = Vec::new();
     // 1 段階目: 現在の名前 → 一時名。
     let mut staged = Vec::new();
     for pair in &batch.entries {
@@ -349,24 +374,26 @@ pub fn undo(batch: &RenameBatch) -> UndoReport {
         let temp = temp_path(current.parent().unwrap_or(Path::new(".")));
         match move_verified(current, &temp, pair.file_key.as_deref()) {
             Ok(()) => staged.push((pair, temp)),
-            Err(MoveError::Replaced) => {
-                outcomes.push(outcome(pair, Some("リネーム後の名前の場所に、別のファイルが置かれています。".into())))
+            Err(error) => {
+                outcomes.push(outcome(pair, Some(error.message("リネーム後の名前の場所に、別のファイルが置かれています。"))))
             }
-            Err(MoveError::Io(error)) => outcomes.push(outcome(pair, Some(describe_io_error(&error)))),
         }
     }
     // 2 段階目: 一時名 → 元の名前。元の名前が使われていれば戻さない（上書きしない）。
     for (pair, temp) in staged {
         let original = Path::new(&pair.from);
-        let error = match rename_no_replace(&temp, original) {
-            Ok(()) => None,
+        let error = match move_verified(&temp, original, pair.file_key.as_deref()) {
+            Ok(()) => {
+                restored.push(pair.to.clone());
+                None
+            }
             Err(e) => {
                 let message = if original.exists() {
                     "元の名前のファイルが既にあります".to_owned()
                 } else {
-                    describe_io_error(&e)
+                    e.message("一時名のファイルが別のファイルに置き換わっています")
                 };
-                let (message, stuck) = restore(&temp, Path::new(&pair.to), message);
+                let (message, stuck) = restore(&temp, Path::new(&pair.to), pair.file_key.as_deref(), message);
                 if stuck {
                     moved.push((pair.to.clone(), temp.to_string_lossy().into_owned()));
                 }
@@ -375,7 +402,7 @@ pub fn undo(batch: &RenameBatch) -> UndoReport {
         };
         outcomes.push(outcome(pair, error));
     }
-    UndoReport { outcomes, moved }
+    UndoReport { outcomes, moved, restored }
 }
 
 fn describe_io_error(error: &std::io::Error) -> String {
@@ -417,6 +444,10 @@ pub fn record_undo(path: &Path, id: &str, restored: &[String], moved: &[(String,
         batch.entries.retain(|pair| !restored.contains(&pair.to));
         for pair in &mut batch.entries {
             if let Some((_, temp)) = moved.iter().find(|(to, _)| *to == pair.to) {
+                // 一覧に出ているパスは最初のリネーム後のパスのまま覚えておく
+                if pair.listed.is_none() {
+                    pair.listed = Some(pair.to.clone());
+                }
                 pair.to = temp.clone();
             }
         }
@@ -446,7 +477,7 @@ mod tests {
         fs::write(dir.path().join("a.txt"), "A").unwrap();
         fs::write(dir.path().join("b.txt"), "B").unwrap();
         // 上書きしない名前の変更
-        assert!(rename_no_replace(&dir.path().join("a.txt"), &dir.path().join("b.txt")).is_err());
+        assert!(move_verified(&dir.path().join("a.txt"), &dir.path().join("b.txt"), None).is_err());
         assert_eq!(fs::read_to_string(dir.path().join("b.txt")).unwrap(), "B");
 
         // 一覧に追加した後で、同じ名前の別のファイルに置き換わった
@@ -483,8 +514,8 @@ mod tests {
         let batch = batch.unwrap();
         push_history(&history, batch.clone()).unwrap();
         fs::write(d2.join("y.pdf"), "塞ぐ").unwrap();
-        let first = undo(&batch).outcomes;
-        let restored: Vec<String> = first.iter().filter(|o| o.error.is_none()).map(|o| o.from.clone()).collect();
+        let first = undo(&batch);
+        let restored = first.restored.clone();
         assert_eq!(restored.len(), 1);
         record_undo(&history, &batch.id, &restored, &[]).unwrap();
         let left = load_history(&history).remove(0);
@@ -511,6 +542,8 @@ mod tests {
         assert_eq!(Path::new(&left.entries[0].to), temp.as_path());
         let report = undo(&left);
         assert!(report.outcomes[0].error.is_none(), "{:?}", report.outcomes);
+        // 一覧に出ているパス（最初のリネーム後のパス）で結果を返す
+        assert_eq!(report.outcomes[0].from, batch.entries[0].to);
         assert_eq!(fs::read_to_string(dir.path().join("a.txt")).unwrap(), "A");
     }
 
@@ -534,6 +567,28 @@ mod tests {
         move_verified(&a, &japanese, key.as_deref()).unwrap();
         assert_eq!(fs::read_to_string(&japanese).unwrap(), "A");
         assert_eq!(file_key(&japanese), key);
+    }
+
+    #[test]
+    fn links_are_not_renamed() {
+        let dir = tempfile::tempdir().unwrap();
+        let other = dir.path().join("other");
+        fs::create_dir_all(&other).unwrap();
+        fs::write(other.join("real.pdf"), "本物").unwrap();
+        let link = dir.path().join("link.pdf");
+        // シンボリックリンクは開発者モードか管理者権限でないと作れないので、作れない環境では確かめない
+        let made = std::process::Command::new("cmd")
+            .args(["/c", "mklink"])
+            .arg(&link)
+            .arg(other.join("real.pdf"))
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if !made {
+            return;
+        }
+        let (batch, outcomes) = execute(&[request(dir.path(), "link.pdf", "renamed.pdf")], "テスト");
+        assert!(batch.is_none() && outcomes[0].error.as_deref().is_some_and(|e| e.contains("リンク")), "{outcomes:?}");
+        assert!(other.join("real.pdf").is_file(), "リンク先の本物は動かさない");
     }
 
     #[test]
@@ -572,10 +627,11 @@ mod tests {
         let history_path = dir.path().join("history.json");
         push_history(&history_path, batch.clone().unwrap()).unwrap();
         let batch = batch.unwrap();
-        let undone = undo(&batch).outcomes;
+        let report = undo(&batch);
+        let undone = report.outcomes;
         assert!(undone.iter().all(|o| o.error.is_none()), "{undone:?}");
         assert!(dir.path().join("x.pdf").is_file() && dir.path().join("y.pdf").is_file());
-        let restored: Vec<String> = undone.iter().map(|o| o.from.clone()).collect();
+        let restored = report.restored;
         record_undo(&history_path, &batch.id, &restored, &[]).unwrap();
         assert!(load_history(&history_path)[0].undone);
     }

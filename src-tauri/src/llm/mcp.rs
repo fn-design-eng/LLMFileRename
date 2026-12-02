@@ -169,7 +169,7 @@ fn view_tools(pdf: bool) -> Vec<Tool> {
     properties.insert("height".into(), fraction(&format!("Height as a fraction of the whole {target} height.")));
     let region_schema = json!({"type": "object", "additionalProperties": false, "required": required, "properties": properties});
     let region_text = if pdf {
-        "Return a part of a PDF page rendered at high resolution, to read small text such as a drawing title block. Coordinates are fractions (0 to 1) of the whole page, origin at the top-left. Use only when needed."
+        "Return a part of a PDF page rendered at high resolution, to read small text such as a drawing title block. Coordinates are fractions (0 to 1) of the whole page, origin at the top-left. Values typed into PDF form fields are not drawn here (view_page shows them). Use only when needed."
     } else {
         "Return a part of the attached image at its original resolution, to read small text such as a drawing title block. Coordinates are fractions (0 to 1) of the whole image, origin at the top-left. Use only when needed."
     };

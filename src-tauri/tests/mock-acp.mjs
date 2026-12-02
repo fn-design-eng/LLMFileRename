@@ -182,7 +182,15 @@ async function prompt(id, params) {
         sessionUpdate: 'tool_call', toolCallId: 't3', kind: 'execute', title: 'mcp.llmfr.propose_filename',
         rawInput: { server: 'llmfr', tool: 'propose_filename' } } } });
     }
-    const ownCall = kind === 'codex' ? { toolCallId: 't3' } : { toolCallId: 't3', title: 'mcp__llmfr__propose_filename' };
+    // 表示名だけ（ツール名が無い）では許可しない
+    const titleOnly = await askClient('session/request_permission', { sessionId: state.sessionId, toolCall: { toolCallId: 't5', title: 'mcp__llmfr__propose_filename' }, options });
+    assert.deepEqual(titleOnly.outcome, { outcome: 'selected', optionId: 'reject' });
+    // ツール名が自分のツールでも、実行系の種類なら許可しない
+    const mixed = await askClient('session/request_permission', { sessionId: state.sessionId, toolCall: { toolCallId: 't6', title: 'x', kind: 'execute', _meta: { claudeCode: { toolName: 'mcp__llmfr__propose_filename' } } }, options });
+    assert.deepEqual(mixed.outcome, { outcome: 'selected', optionId: 'reject' });
+    const ownCall = kind === 'codex'
+      ? { toolCallId: 't3' }
+      : { toolCallId: 't3', title: 'mcp__llmfr__propose_filename', kind: 'other', _meta: { claudeCode: { toolName: 'mcp__llmfr__propose_filename' } } };
     const own = await askClient('session/request_permission', { sessionId: state.sessionId, toolCall: ownCall, options });
     assert.deepEqual(own.outcome, { outcome: 'selected', optionId: 'allow' });
   }

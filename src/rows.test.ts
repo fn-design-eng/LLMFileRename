@@ -7,6 +7,7 @@ import {
   nextSort,
   rangeIds,
   sortRows,
+  withFresh,
   type Row,
 } from "./rows";
 
@@ -82,5 +83,17 @@ describe("countRows", () => {
       row("3", "c", { status: "waiting" }),
     ]);
     expect(c).toEqual({ total: 3, proposed: 1, failed: 1, busy: 1 });
+  });
+});
+
+describe("withFresh", () => {
+  const file = { id: "1", path: "D:\\x\\a.pdf", name: "a.pdf", extension: "pdf", kind: "pdf" as const, size: 1, modified: null, fileKey: "k1" };
+  it("同じ実体なら取り直した情報で更新し、id は残す", () => {
+    const fresh = new Map([["d:\\x\\a.pdf", { ...file, id: "9", size: 5 }]]);
+    expect(withFresh(file, fresh)).toEqual({ ...file, size: 5 });
+  });
+  it("別の実体に置き換わっていたら取り込まない", () => {
+    const fresh = new Map([["d:\\x\\a.pdf", { ...file, id: "9", size: 5, fileKey: "k2" }]]);
+    expect(withFresh(file, fresh)).toBe(file);
   });
 });

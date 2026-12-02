@@ -189,3 +189,15 @@ export function countRows(rows: Row[]): Counts {
   }
   return c;
 }
+
+/**
+ * 取り直した情報で、行の id はそのままにファイルの情報を更新する。
+ * 実体（fileKey）が違う場合は別のファイルに置き換わっているので取り込まない
+ * （元の実体のまま残し、次の操作で置き換わりを検出させる）。
+ */
+export function withFresh(file: FileEntry, fresh: Map<string, FileEntry>): FileEntry {
+  const f = fresh.get(file.path.toLowerCase());
+  if (!f) return file;
+  if (file.fileKey && f.fileKey !== file.fileKey) return file;
+  return { ...f, id: file.id };
+}
