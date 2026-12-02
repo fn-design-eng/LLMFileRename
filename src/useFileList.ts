@@ -231,7 +231,7 @@ export function useFileList(opts: Options) {
             : r,
         ),
       );
-      setRunUsage(EMPTY_RUN_USAGE);
+      setRunUsage({ ...EMPTY_RUN_USAGE, provider: s.provider });
       setRunning(true);
       try {
         // 今回は作り直さない行の命名案は、同じフォルダで重ならないよう使用済みとして渡す

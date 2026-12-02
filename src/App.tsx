@@ -14,9 +14,10 @@ import HistoryDialog from "./components/HistoryDialog";
 import { AboutDialog, RenameConfirmDialog } from "./components/SmallDialogs";
 import { MessageBox, type MessageSpec } from "./components/Dialog";
 import { PROVIDER_LABELS } from "./components/ui";
+import UsageDialog from "./components/UsageDialog";
 import TitleBar from "./components/TitleBar";
 
-type DialogName = "rules" | "settings" | "history" | "about" | "rename" | null;
+type DialogName = "rules" | "settings" | "history" | "about" | "usage" | "rename" | null;
 
 export default function App() {
   const [initial, setInitial] = useState<AppState | null>(null);
@@ -284,6 +285,7 @@ function Shell({ initial }: { initial: AppState }) {
         { type: "sep", id: "s5" },
         { id: "settings", label: "接続の設定…", onSelect: () => setDialog("settings") },
         { id: "history", label: "履歴と元に戻す…", onSelect: () => setDialog("history") },
+        { id: "usage", label: "使用量の内訳…", disabled: list.runUsage.calls === 0, onSelect: () => setDialog("usage") },
       ],
     },
     {
@@ -431,7 +433,13 @@ function Shell({ initial }: { initial: AppState }) {
         </div>
         <div className="sb-panel">推論強度: {runEffort ?? "既定"}</div>
         {list.runUsage.calls > 0 && (
-          <div className="sb-panel" title="今回の実行のトークン使用量と料金（目安）">
+          <div
+            className="sb-panel"
+            title="ダブルクリックで使用量の内訳を表示"
+            // 押したときにフォーカスを移さない（閉じたあと、元の場所にフォーカスを戻せるように）
+            onMouseDown={(e) => e.preventDefault()}
+            onDoubleClick={() => setDialog("usage")}
+          >
             {runTotalText(list.runUsage, settings.pricing.usdJpy)}
           </div>
         )}
@@ -455,6 +463,9 @@ function Shell({ initial }: { initial: AppState }) {
       )}
       {dialog === "history" && (
         <HistoryDialog refreshKey={historyKey} onClose={() => setDialog(null)} onMessage={showMessage} onStatus={onStatus} onUndone={list.applyUndo} />
+      )}
+      {dialog === "usage" && (
+        <UsageDialog usage={list.runUsage} usdJpy={settings.pricing.usdJpy} onClose={() => setDialog(null)} />
       )}
       {dialog === "about" && <AboutDialog version={initial.version} onClose={() => setDialog(null)} />}
       {dialog === "rename" && (

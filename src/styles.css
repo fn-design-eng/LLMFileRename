@@ -1174,3 +1174,27 @@ label.check > input[type="checkbox"] {
   min-height: 90px;
   max-height: 260px;
 }
+
+/* 使用量の内訳 */
+.usage-dlg {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  height: 100%;
+}
+.usage-dlg .table-box {
+  flex: 1;
+  height: auto;
+  min-height: 0;
+}
+.usage-table td.num,
+.usage-table th.num {
+  text-align: right;
+  white-space: nowrap;
+}
+.usage-table tr.total td {
+  border-top: 1px solid var(--shadow);
+}
+.usage-note {
+  margin: 0;
+}

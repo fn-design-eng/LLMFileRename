@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { EMPTY_RUN_USAGE, addUsage, formatTokens, formatUsd, formatYen, runTotalText, usageLine } from "./usage";
+import { EMPTY_RUN_USAGE, addUsage, costCell, formatTokens, formatUsd, formatYen, runTotalText, usageNote, usageRows } from "./usage";
 import type { TokenUsage } from "./types";
 
 function usage(over: Partial<TokenUsage> = {}): TokenUsage {
@@ -29,64 +29,97 @@ describe("formatYen / formatUsd", () => {
   });
 });
 
-describe("usageLine", () => {
-  it("金額つき", () => {
-    expect(usageLine(usage({ inputTokens: 12345, outputTokens: 678, usd: 0.0077 }), 160)).toBe(
-      "入力 12,345 / 出力 678（約 ¥1.23・$0.0077）",
-    );
+describe("usageRows", () => {
+  it("入力 / 出力と料金（キャッシュが 0 なら行ごと出さない）", () => {
+    expect(usageRows(usage({ inputTokens: 25941, outputTokens: 154, usd: 0.0027 }), 160)).toEqual([
+      ["入力 / 出力", "25,941 / 154"],
+      ["料金（概算）", "約 ¥0.43・$0.0027"],
+    ]);
+  });
+  it("キャッシュは 0 でない方だけ出し、API 換算なら見出しを変える", () => {
+    const both = usageRows(usage({ cacheReadTokens: 12416, cacheWriteTokens: 3608, apiEquivalent: true }), 160);
+    expect(both[1]).toEqual(["キャッシュ", "読込 12,416 / 作成 3,608"]);
+    expect(both[2][0]).toBe("料金（API 換算）");
+    expect(usageRows(usage({ cacheReadTokens: 5 }), 160)[1]).toEqual(["キャッシュ", "読込 5"]);
+    expect(usageRows(usage({ cacheWriteTokens: 7 }), 160)[1]).toEqual(["キャッシュ", "作成 7"]);
   });
   it("単価未設定", () => {
-    expect(usageLine(usage({ inputTokens: 12345, outputTokens: 678, usd: null }), 160)).toBe(
-      "入力 12,345 / 出力 678（単価未設定）",
-    );
+    expect(usageRows(usage({ usd: null }), 160).at(-1)).toEqual(["料金（概算）", "単価未設定"]);
   });
 });
 
-describe("キャッシュと API 換算", () => {
-  it("usageLine はキャッシュを付け、API 換算の金額に印を付ける", () => {
-    const u = usage({ inputTokens: 100, outputTokens: 10, cacheReadTokens: 2000, cacheWriteTokens: 300, usd: 0.0077, apiEquivalent: true });
-    expect(usageLine(u, 160)).toBe("入力 100 / 出力 10 / キャッシュ読込 2,000 / キャッシュ作成 300（API 換算 約 ¥1.23・$0.0077）");
+describe("runTotalText（ステータスバー）", () => {
+  it("API 換算は金額だけ", () => {
+    const t = addUsage(EMPTY_RUN_USAGE, usage({ apiEquivalent: true, usd: 0.0996 }));
+    expect(runTotalText(t, 160)).toBe("API 換算 約 ¥15.94");
   });
-  it("キャッシュが 0 なら出さない", () => {
-    expect(usageLine(usage({ inputTokens: 5, outputTokens: 1, usd: 0.0077 }), 160)).not.toContain("キャッシュ");
+  it("Bedrock", () => {
+    const t = addUsage(EMPTY_RUN_USAGE, usage({ usd: 0.075 }));
+    expect(runTotalText(t, 160)).toBe("Bedrock 約 ¥12.00");
   });
-  it("runTotalText は API 換算なら見出しを変える", () => {
-    let t = addUsage(EMPTY_RUN_USAGE, usage({ cacheReadTokens: 50, apiEquivalent: true, usd: 0.5 }));
-    t = addUsage(t, usage({ cacheReadTokens: 50, apiEquivalent: true, usd: 0.25 }));
-    expect(t.cacheReadTokens).toBe(100);
-    expect(runTotalText(t, 160)).toBe("API 換算: 入力 2,000 / 出力 200 / キャッシュ読込 100 トークン 約 ¥120・$0.7500");
+  it("単価未設定が混じる", () => {
+    let t = addUsage(EMPTY_RUN_USAGE, usage({ apiEquivalent: true, usd: 0.0996 }));
+    t = addUsage(t, usage({ apiEquivalent: true, usd: null }));
+    expect(runTotalText(t, 160)).toBe("API 換算 約 ¥15.94（未設定あり）");
+  });
+  it("すべて単価未設定", () => {
+    const t = addUsage(EMPTY_RUN_USAGE, usage({ apiEquivalent: true, usd: null }));
+    expect(runTotalText(t, 160)).toBe("API 換算 単価未設定");
   });
 });
 
-describe("addUsage / runTotalText", () => {
+describe("costCell / usageNote（単価未設定の扱い）", () => {
+  it("全部が未設定なら金額を出さず、一部なら印を付ける", () => {
+    expect(costCell(0, 2, 2, 160)).toBe("単価未設定");
+    expect(costCell(0.5, 1, 2, 160)).toBe("¥80.00（未設定あり）");
+    expect(costCell(0.5, 0, 2, 160)).toBe("¥80.00");
+  });
+  it("注記は、未設定があれば小計と書き、全部なら金額を出さない", () => {
+    let t = addUsage(EMPTY_RUN_USAGE, usage({ usd: 0.5, apiEquivalent: true }));
+    t = addUsage(t, usage({ usd: null, apiEquivalent: true }));
+    expect(usageNote(t, 160)).toContain("単価が分かる分の小計 約 ¥80.00・$0.5000（単価未設定の 1 件を除く）");
+    const none = addUsage(EMPTY_RUN_USAGE, usage({ usd: null }));
+    expect(usageNote(none, 160)).toContain("単価未設定のため、金額は出せません。");
+    expect(usageNote(none, 160)).not.toContain("¥");
+  });
+});
+
+describe("usageNote", () => {
+  it("API 換算と Bedrock で注記を変える", () => {
+    const a = addUsage(EMPTY_RUN_USAGE, usage({ apiEquivalent: true, usd: 0.0996 }));
+    expect(usageNote(a, 160)).toBe("合計 約 ¥15.94・$0.0996。API 換算は、同じ量を API で使った場合の参考額で、実際の請求ではありません。");
+    const b = addUsage(EMPTY_RUN_USAGE, usage({ usd: 0.0996 }));
+    expect(usageNote(b, 160)).toContain("概算で、実際の請求は AWS の価格と為替で決まります。");
+  });
+});
+
+describe("addUsage", () => {
   it("合計に足す", () => {
-    let t = addUsage(EMPTY_RUN_USAGE, usage({ calls: 2, inputTokens: 100, outputTokens: 10, usd: 0.5 }));
+    let t = addUsage(EMPTY_RUN_USAGE, usage({ calls: 2, inputTokens: 100, outputTokens: 10, cacheReadTokens: 50, usd: 0.5 }));
     t = addUsage(t, usage({ calls: 1, inputTokens: 50, outputTokens: 5, usd: 0.25 }));
-    expect(t).toEqual({
-      calls: 3,
-      inputTokens: 150,
-      outputTokens: 15,
-      cacheReadTokens: 0,
-      cacheWriteTokens: 0,
-      apiEquivalent: false,
-      usd: 0.75,
-      unpriced: false,
-    });
-    expect(runTotalText(t, 160)).toBe("Bedrock: 入力 150 / 出力 15 トークン 約 ¥120・$0.7500");
+    expect(t.calls).toBe(3);
+    expect(t.files).toBe(2);
+    expect(t.inputTokens).toBe(150);
+    expect(t.outputTokens).toBe(15);
+    expect(t.cacheReadTokens).toBe(50);
+    expect(t.usd).toBe(0.75);
+    expect(t.unpriced).toBe(false);
+    expect(t.unpricedFiles).toBe(0);
   });
-  it("単価不明は金額に足さず、印を付ける", () => {
-    let t = addUsage(EMPTY_RUN_USAGE, usage({ usd: 0.5 }));
-    t = addUsage(t, usage({ usd: null }));
-    expect(t.usd).toBe(0.5);
+  it("モデル名ごとに集計する（a+b は 1 つの名前）", () => {
+    let t = addUsage(EMPTY_RUN_USAGE, usage({ model: "opus", inputTokens: 100, usd: 0.5 }));
+    t = addUsage(t, usage({ model: "opus+haiku", inputTokens: 10, usd: 0.1 }));
+    t = addUsage(t, usage({ model: "opus", inputTokens: 200, usd: null }));
+    expect([...t.byModel.keys()]).toEqual(["opus", "opus+haiku"]);
+    const opus = t.byModel.get("opus");
+    expect(opus).toMatchObject({ files: 2, inputTokens: 300, usd: 0.5, unpricedFiles: 1 });
+    expect(t.byModel.get("opus+haiku")).toMatchObject({ files: 1, unpricedFiles: 0 });
+    expect(t.unpricedFiles).toBe(1);
     expect(t.unpriced).toBe(true);
-    expect(runTotalText(t, 160)).toContain("（単価未設定のモデルあり）");
-  });
-  it("すべて単価不明なら金額は出さない", () => {
-    const t = addUsage(EMPTY_RUN_USAGE, usage({ usd: null }));
-    expect(runTotalText(t, 160)).toBe("Bedrock: 入力 1,000 / 出力 100 トークン（単価未設定のモデルあり）");
   });
   it("元の合計は変えない", () => {
     addUsage(EMPTY_RUN_USAGE, usage());
     expect(EMPTY_RUN_USAGE.calls).toBe(0);
+    expect(EMPTY_RUN_USAGE.byModel.size).toBe(0);
   });
 });
