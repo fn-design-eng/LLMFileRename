@@ -81,6 +81,18 @@ pub struct TokenUsage {
     pub api_equivalent: bool,
 }
 
+/// 聞き直しでモデルが変わったときも、両方のモデル名を重ねずに残す（`a+b` の形。空の名前は無視）。
+fn join_models(a: &str, b: &str) -> String {
+    let mut names: Vec<&str> = Vec::new();
+    for name in a.split('+').chain(b.split('+')) {
+        let name = name.trim();
+        if !name.is_empty() && !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    names.join("+")
+}
+
 impl TokenUsage {
     /// 聞き直しの分などを足し合わせる。金額は両方わかるときだけ足す。
     pub fn merge(total: Option<TokenUsage>, more: Option<TokenUsage>) -> Option<TokenUsage> {
@@ -88,7 +100,7 @@ impl TokenUsage {
             (None, more) => more,
             (total, None) => total,
             (Some(a), Some(b)) => Some(TokenUsage {
-                model: if a.model.is_empty() { b.model } else { a.model },
+                model: join_models(&a.model, &b.model),
                 calls: a.calls + b.calls,
                 input_tokens: a.input_tokens + b.input_tokens,
                 output_tokens: a.output_tokens + b.output_tokens,
@@ -483,6 +495,14 @@ mod tests {
         )
         .unwrap();
         assert_eq!((merged.calls, merged.input_tokens, merged.usd), (2, 12, None));
+        // 聞き直しでモデルが変わっても、モデル名を重ねずに残す。
+        let merged = TokenUsage::merge(
+            Some(TokenUsage { model: "a".into(), ..Default::default() }),
+            Some(TokenUsage { model: "a+b".into(), ..Default::default() }),
+        )
+        .unwrap();
+        assert_eq!(merged.model, "a+b");
+        assert_eq!(join_models("", "b"), "b");
         let defaults = serde_json::to_value(ProviderDefaults::default()).unwrap();
         for provider in [Provider::ClaudeSubscription, Provider::ClaudeBedrock, Provider::ChatGptSubscription] {
             let key = serde_json::to_value(provider).unwrap();
