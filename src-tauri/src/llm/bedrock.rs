@@ -16,10 +16,10 @@ use base64::{engine::general_purpose::STANDARD, Engine as _};
 use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 use serde_json::{json, Map, Value};
 
-use super::login::{run_cli_raw, AWS_REMOVED_ENV};
+use super::login::{run_exe_raw, AWS_REMOVED_ENV};
 use super::mcp::{self, PAGE_TOOL, REGION_TOOL, TOOL_NAME};
 use super::{not_registered, pricing, ProposalInput, RawProposal};
-use crate::model::{ConnectionSettings, ModelPrice, TokenUsage};
+use crate::model::{ConnectionSettings, Provider, TokenUsage};
 
 /// InvokeModel の本文に入れる API の版（Bedrock の全 Claude モデルで使える値）。
 const ANTHROPIC_VERSION: &str = "bedrock-2023-05-31";
@@ -57,6 +57,7 @@ static CACHE: tokio::sync::Mutex<Option<Cached>> = tokio::sync::Mutex::const_new
 
 /// プロファイルの認証情報（期限が近くなければ前回の値）。`refresh` で必ず取り直す。
 pub(crate) async fn credentials(profile: &str, refresh: bool) -> Result<AwsCredentials, String> {
+    let profile = profile.trim();
     let mut cache = CACHE.lock().await;
     if !refresh {
         if let Some(cached) = cache.as_ref() {
@@ -66,14 +67,18 @@ pub(crate) async fn credentials(profile: &str, refresh: bool) -> Result<AwsCrede
         }
     }
     *cache = None;
-    let output = run_cli_raw(
+    if !valid_profile(profile) {
+        return Err("AWS プロファイル名に使えない文字が含まれています。".into());
+    }
+    // シェルを通さず aws.exe を直接起動する（プロファイル名は 1 つの引数として渡る）。
+    let output = run_exe_raw(
         "aws",
         &["configure", "export-credentials", "--profile", profile, "--format", "process"],
         AWS_REMOVED_ENV,
         &[("AWS_EC2_METADATA_DISABLED", "true")],
     )
     .await
-    .map_err(|error| format!("{error} AWS CLI v2 がインストールされているか確認してください。"))?;
+    .map_err(|_| "AWS CLI を実行できません。AWS CLI v2 がインストールされ、PATH に入っているか確認してください。".to_owned())?;
     if !output.success {
         return Err(credentials_error(profile, &output.stderr));
     }
@@ -113,9 +118,17 @@ fn credentials_error(profile: &str, stderr: &str) -> String {
     } else if lower.contains("sso") || lower.contains("expired") || lower.contains("token") {
         format!("AWS SSO のログインが必要です。ターミナルで `aws sso login --profile {profile}` を実行してください。")
     } else {
-        let detail: String = stderr.trim().chars().take(200).collect();
-        format!("AWS の認証情報を取得できませんでした。プロファイルとログイン状態を確認してください。{detail}")
+        // AWS CLI の出力は判断にだけ使い、画面・ログには出さない。
+        "AWS の認証情報を取得できませんでした。プロファイルとログイン状態を確認してください（ターミナルで aws sts get-caller-identity --profile <プロファイル名> を実行すると理由が分かります）。".into()
     }
+}
+
+/// プロファイル名（AWS CLI の引数になる）。英数字と ._-+@=,/ だけ、`-` で始まる名前は受け付けない。
+pub(crate) fn valid_profile(profile: &str) -> bool {
+    !profile.is_empty()
+        && profile.len() <= 128
+        && !profile.starts_with('-')
+        && profile.chars().all(|c| c.is_ascii_alphanumeric() || "._-+@=,/".contains(c))
 }
 
 /// URL のパスに入れるときに残す文字（それ以外は % で書く。ARN の `:`・`/` も含む）。
@@ -164,14 +177,19 @@ fn sign(credentials: &AwsCredentials, region: &str, url: &str, body: &[u8]) -> R
     Ok(out)
 }
 
-fn client() -> &'static reqwest::Client {
-    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-    CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(30))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new())
-    })
+/// 署名済みの要求を送るクライアント。リダイレクトは追わない（転送先に一時トークンや本文を送らないため）。
+fn client() -> Result<&'static reqwest::Client, String> {
+    static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(30))
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .map_err(|_| "Bedrock に接続する準備ができませんでした（TLS の初期化に失敗）。".to_owned())
+        })
+        .as_ref()
+        .map_err(Clone::clone)
 }
 
 /// Bedrock のエラー応答。
@@ -199,8 +217,9 @@ impl ApiError {
 /// エラー応答を、利用者向けの文にする。
 fn describe_error(error: &ApiError, settings: &ConnectionSettings, model_id: &str) -> String {
     let profile = &settings.bedrock.profile;
+    // 応答の本文（message）は判断にだけ使い、画面・ログには出さない（HTTP の状態と種類だけ出す）。
     let lower = error.message.to_ascii_lowercase();
-    let message: String = error.message.chars().take(200).collect();
+    let message = if error.kind.is_empty() { format!("HTTP {}", error.status) } else { format!("HTTP {} {}", error.status, error.kind) };
     if error.stale_credentials() {
         format!("AWS の認証が切れています。ターミナルで `aws sso login --profile {profile}` を実行してください。")
     } else if error.kind.contains("AccessDenied") || error.status == 403 {
@@ -217,13 +236,14 @@ fn describe_error(error: &ApiError, settings: &ConnectionSettings, model_id: &st
     } else if error.status == 429 || error.kind.contains("Throttling") {
         "Bedrock の利用上限に達しました（混雑またはクォータ）。しばらく待ってからやり直すか、同時に処理するファイル数を減らしてください。".into()
     } else {
-        let kind = if error.kind.is_empty() { String::new() } else { format!(" {}", error.kind) };
-        format!("Bedrock の呼び出しに失敗しました（HTTP {}{kind}）。{message}", error.status)
+        format!("Bedrock の呼び出しに失敗しました（{message}）。")
     }
 }
 
 enum CallError {
     Api(ApiError),
+    /// 接続を確立できなかった（要求は届いていないので、再試行しても二重にならない）。
+    Connect(String),
     Other(String),
 }
 
@@ -231,13 +251,24 @@ enum CallError {
 async fn invoke_once(credentials: &AwsCredentials, region: &str, model_id: &str, body: &[u8]) -> Result<Value, CallError> {
     let url = invoke_url(region, model_id);
     let headers = sign(credentials, region, &url, body).map_err(CallError::Other)?;
-    let mut request = client().post(&url).body(body.to_vec());
+    let mut request = client().map_err(CallError::Other)?.post(&url).body(body.to_vec());
     for (name, value) in &headers {
         request = request.header(name.as_str(), value.as_str());
     }
     let response = request.send().await.map_err(|error| {
-        CallError::Other(format!("Bedrock に接続できませんでした。ネットワークとリージョンを確認してください。({})", without_url(error)))
+        let message = "Bedrock に接続できませんでした。ネットワーク・プロキシとリージョンを確認してください。";
+        // 接続を確立できなかった（要求はまだ届いていない）ときだけ、再試行してよい。
+        if error.is_connect() {
+            CallError::Connect(message.into())
+        } else if error.is_timeout() {
+            CallError::Other("Bedrock の応答がありませんでした（タイムアウト）。".into())
+        } else {
+            CallError::Other(message.into())
+        }
     })?;
+    if response.status().is_redirection() {
+        return Err(CallError::Other("Bedrock から想定外の転送（リダイレクト）が返されました。プロキシやリージョンの設定を確認してください。".into()));
+    }
     let status = response.status().as_u16();
     let kind = response
         .headers()
@@ -248,18 +279,16 @@ async fn invoke_once(credentials: &AwsCredentials, region: &str, model_id: &str,
     let text = response
         .text()
         .await
-        .map_err(|error| CallError::Other(format!("Bedrock の応答を受け取れませんでした。({})", without_url(error))))?;
+        .map_err(|_| CallError::Other("Bedrock の応答を受け取れませんでした（通信が途中で切れました）。".into()))?;
     if !(200..300).contains(&status) {
+        // message は判断にだけ使う（describe_error は画面・ログに出さない）。JSON でない本文は使わない。
         let parsed: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
-        let message = parsed["message"].as_str().or_else(|| parsed["Message"].as_str()).unwrap_or(&text).to_owned();
+        let message = parsed["message"].as_str().or_else(|| parsed["Message"].as_str()).unwrap_or_default().to_owned();
         return Err(CallError::Api(ApiError { status, kind, message }));
     }
     serde_json::from_str(&text).map_err(|_| CallError::Other("Bedrock の応答を読み取れませんでした。".into()))
 }
 
-fn without_url(error: reqwest::Error) -> String {
-    error.without_url().to_string()
-}
 
 /// 再試行（混雑時は待って最大 3 回、認証切れは 1 回取り直す）を含めて呼ぶ。
 async fn invoke(settings: &ConnectionSettings, model_id: &str, body: &Value) -> Result<Value, String> {
@@ -272,6 +301,10 @@ async fn invoke(settings: &ConnectionSettings, model_id: &str, body: &Value) -> 
         match invoke_once(&credentials, bedrock.region.trim(), model_id, &body).await {
             Ok(value) => return Ok(value),
             Err(CallError::Other(message)) => return Err(message),
+            Err(CallError::Connect(message)) => match waits.next() {
+                Some(seconds) => tokio::time::sleep(Duration::from_secs(seconds)).await,
+                None => return Err(message),
+            },
             Err(CallError::Api(error)) if error.stale_credentials() && !refreshed => {
                 refreshed = true;
                 credentials = super::bedrock::credentials(&bedrock.profile, true).await?;
@@ -344,16 +377,16 @@ pub(crate) async fn propose(
 struct Usage {
     label: String,
     shared: Arc<Mutex<TokenUsage>>,
-    price: Option<ModelPrice>,
+    rate: Option<pricing::Rate>,
     outcome: &'static str,
 }
 
 impl Usage {
-    fn new(label: &str, model: &str, price: Option<ModelPrice>, shared: Arc<Mutex<TokenUsage>>) -> Self {
+    fn new(label: &str, model: &str, rate: Option<pricing::Rate>, shared: Arc<Mutex<TokenUsage>>) -> Self {
         if let Ok(mut usage) = shared.lock() {
             usage.model = model.to_owned();
         }
-        Self { label: label.to_owned(), shared, price, outcome: "中断" }
+        Self { label: label.to_owned(), shared, rate, outcome: "中断" }
     }
 
     /// 応答の `usage` を足す。
@@ -365,7 +398,7 @@ impl Usage {
             usage.output_tokens += n("output_tokens");
             usage.cache_write_tokens += n("cache_creation_input_tokens");
             usage.cache_read_tokens += n("cache_read_input_tokens");
-            usage.usd = self.price.as_ref().map(|price| pricing::cost_usd(&usage, price));
+            usage.usd = self.rate.as_ref().map(|rate| pricing::cost_usd(&usage, rate));
         }
     }
 
@@ -374,18 +407,7 @@ impl Usage {
         if usage.calls == 0 {
             return None;
         }
-        let label = if self.label.is_empty() { String::new() } else { format!(" {}", self.label) };
-        let cost = usage.usd.map_or_else(|| "単価未設定".to_owned(), |usd| format!("${usd:.4}"));
-        Some(format!(
-            "Bedrock 使用量{label}: 結果={} モデル={} 呼び出し={} 入力={} 出力={} キャッシュ作成={} キャッシュ読込={} 概算={cost}",
-            self.outcome,
-            usage.model,
-            usage.calls,
-            usage.input_tokens,
-            usage.output_tokens,
-            usage.cache_write_tokens,
-            usage.cache_read_tokens
-        ))
+        Some(pricing::summary("Bedrock 使用量", &self.label, self.outcome, &usage))
     }
 }
 
@@ -410,7 +432,8 @@ where
     Fut: std::future::Future<Output = Result<Value, String>>,
 {
     // 中止・制限時間でこの処理ごと捨てられたときは、「中断」のまま記録される。
-    let mut usage = Usage::new(&input.label, model_id, pricing::price_for(settings, model_id), shared);
+    let rate = pricing::rate_for(&settings.pricing, Provider::ClaudeBedrock, model_id);
+    let mut usage = Usage::new(&input.label, model_id, rate, shared);
     let result = converse_counted(settings, input, model_id, call, &mut usage).await;
     usage.outcome = if result.is_ok() { "成功" } else { "失敗" };
     result
@@ -553,6 +576,13 @@ mod tests {
         assert!(credentials_error("dev", "The config profile (dev) could not be found").contains("見つかりません"));
         assert!(credentials_error("dev", "'aws' is not recognized as an internal or external command").contains("インストール"));
         assert!(credentials_error("dev", "aws: error: argument operation: Invalid choice").contains("v2"));
+        // 分類できない出力は、画面・ログに出さない。
+        assert!(!credentials_error("dev", "secret-ish output XYZ").contains("XYZ"));
+        // プロファイル名は aws.exe の 1 つの引数になる。シェルの記号・空白・先頭の - は受け付けない。
+        assert!(valid_profile("dev-sso_1") && valid_profile("team/admin@x"));
+        for bad in ["", "a&calc", "a|b", "a b", "-x", "a\"b", "a%PATH%"] {
+            assert!(!valid_profile(bad), "{bad}");
+        }
     }
 
     #[test]
@@ -665,8 +695,8 @@ mod tests {
     #[test]
     fn usage_is_summed_per_file() {
         let shared: Arc<Mutex<TokenUsage>> = Arc::default();
-        let price = ModelPrice { model_id: "m".into(), input_usd: 4.0, output_usd: 20.0 };
-        let mut usage = Usage::new("f1", "global.anthropic.claude-opus-5-5", Some(price), shared.clone());
+        let rate = pricing::Rate { input: 4.0, output: 20.0, cache_read: 0.4 };
+        let mut usage = Usage::new("f1", "global.anthropic.claude-opus-5-5", Some(rate), shared.clone());
         usage.add(&json!({"input_tokens": 1200, "output_tokens": 80, "cache_read_input_tokens": 5}));
         usage.add(&json!({"input_tokens": 3800, "output_tokens": 20, "cache_creation_input_tokens": 7}));
         usage.add(&Value::Null);
@@ -720,6 +750,10 @@ mod tests {
         with_effort.effort = Some("max".into());
         let error = e(400, "ValidationException", "output_config.effort: unsupported value");
         assert!(describe_error(&error, &with_effort, "m").contains("推論強度「max」"));
+        // 応答の本文は出さず、HTTP の状態と種類だけ出す。
+        let other = text(e(400, "ValidationException", "body with PRIVATE text"));
+        assert!(other.contains("HTTP 400 ValidationException") && !other.contains("PRIVATE"), "{other}");
+        assert!(!text(e(403, "AccessDeniedException", "PRIVATE")).contains("PRIVATE"));
         assert!(e(503, "ServiceUnavailableException", "").retryable());
         assert!(!e(400, "ValidationException", "").retryable());
     }

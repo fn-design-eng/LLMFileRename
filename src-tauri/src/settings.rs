@@ -45,7 +45,9 @@ impl Store {
     }
 
     pub fn load_settings(&self) -> ConnectionSettings {
-        read_json(&self.path("settings.json")).unwrap_or_default()
+        let mut settings: ConnectionSettings = read_json(&self.path("settings.json")).unwrap_or_default();
+        settings.migrate();
+        settings
     }
 
     pub fn save_settings(&self, settings: &ConnectionSettings) -> Result<(), String> {

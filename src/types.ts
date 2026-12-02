@@ -7,20 +7,25 @@ export interface BedrockSettings {
   region: string;
   modelIds: string[];
   smallFastModelId: string;
+}
+
+/** 料金表示の設定（接続先共通） */
+export interface PricingSettings {
   /** 1 ドルあたりの円（既定 160） */
   usdJpy: number;
-  /** 単価の上書き（初期値と同じものは持たない） */
+  /** 単価の上書き（モデル ID ごと。null の欄は初期値を使う） */
   prices: ModelPrice[];
 }
 
-/** モデルの単価（100 万トークンあたり、ドル） */
+/** モデルの単価（100 万トークンあたり、ドル）。null は初期値を使う。 */
 export interface ModelPrice {
   modelId: string;
-  inputUsd: number;
-  outputUsd: number;
+  inputUsd: number | null;
+  outputUsd: number | null;
+  cacheReadUsd: number | null;
 }
 
-/** Bedrock のトークン使用量。usd は概算のドル額で、単価が分からないモデルは null。 */
+/** トークン使用量。usd は概算のドル額で、単価が分からないモデルは null。apiEquivalent は、サブスクの API 換算（実際の請求ではない）。 */
 export interface TokenUsage {
   model: string;
   calls: number;
@@ -29,6 +34,7 @@ export interface TokenUsage {
   cacheWriteTokens: number;
   cacheReadTokens: number;
   usd: number | null;
+  apiEquivalent: boolean;
 }
 
 export interface ModelDefault {
@@ -45,6 +51,7 @@ export interface ConnectionSettings {
   effort: string | null;
   defaults: ProviderDefaults;
   bedrock: BedrockSettings;
+  pricing: PricingSettings;
   timeoutSecs: number;
   maxChars: number;
   maxImages: number;

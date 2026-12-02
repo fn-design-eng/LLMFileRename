@@ -20,7 +20,7 @@ pub enum Provider {
     ChatGptSubscription,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Default, Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct BedrockSettings {
     /// AWS CLI の SSO プロファイル名。
@@ -30,35 +30,41 @@ pub struct BedrockSettings {
     pub model_ids: Vec<String>,
     /// Claude Code の補助処理（タイトル生成など）に使うモデル ID（直結にしてからは使っていない。前の設定を保つため残す）。
     pub small_fast_model_id: String,
-    /// 金額の表示に使う為替レート（1 ドルあたりの円）。
+    /// 前の版（dev14〜15）の為替レート・単価。読み込み時に `ConnectionSettings::pricing` へ移す（保存はしない）。
+    #[serde(skip_serializing)]
+    pub usd_jpy: Option<f64>,
+    #[serde(skip_serializing)]
+    pub prices: Option<Vec<ModelPrice>>,
+}
+
+/// 料金の表示（Bedrock の概算料金・サブスクの API 換算）に使う設定。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PricingSettings {
+    /// 為替レート（1 ドルあたりの円）。
     pub usd_jpy: f64,
-    /// 単価の上書き（モデル ID ごと）。無いモデルは初期値（`llm::pricing`）を使う。
+    /// 単価の上書き（モデル ID ごと）。無いモデル・空欄は初期値（`llm::pricing`）を使う。
     pub prices: Vec<ModelPrice>,
 }
 
-impl Default for BedrockSettings {
+impl Default for PricingSettings {
     fn default() -> Self {
-        Self {
-            profile: String::new(),
-            region: String::new(),
-            model_ids: Vec::new(),
-            small_fast_model_id: String::new(),
-            usd_jpy: 160.0,
-            prices: Vec::new(),
-        }
+        Self { usd_jpy: 160.0, prices: Vec::new() }
     }
 }
 
-/// モデルの単価（100 万トークンあたりのドル）。
+/// モデルの単価（100 万トークンあたりのドル）。None は初期値を使う（初期値も無ければ単価未設定）。
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ModelPrice {
     pub model_id: String,
-    pub input_usd: f64,
-    pub output_usd: f64,
+    pub input_usd: Option<f64>,
+    pub output_usd: Option<f64>,
+    /// キャッシュ読み込みの単価。None は初期値、それも無ければ入力の 0.1 倍。
+    pub cache_read_usd: Option<f64>,
 }
 
-/// 1 ファイル分のトークン使用量（Bedrock）。
+/// 1 ファイル分のトークン使用量。
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct TokenUsage {
@@ -71,6 +77,8 @@ pub struct TokenUsage {
     pub cache_read_tokens: u64,
     /// 概算の金額（ドル）。単価が分からないモデルは None。
     pub usd: Option<f64>,
+    /// サブスク接続の API 換算（実際の請求ではない）なら true。Bedrock は false（概算料金）。
+    pub api_equivalent: bool,
 }
 
 impl TokenUsage {
@@ -87,6 +95,7 @@ impl TokenUsage {
                 cache_write_tokens: a.cache_write_tokens + b.cache_write_tokens,
                 cache_read_tokens: a.cache_read_tokens + b.cache_read_tokens,
                 usd: a.usd.zip(b.usd).map(|(x, y)| x + y),
+                api_equivalent: a.api_equivalent || b.api_equivalent,
             }),
         }
     }
@@ -101,6 +110,8 @@ pub struct ConnectionSettings {
     /// 推論強度（low / medium / high / xhigh / max など）。None はモデル既定。
     pub effort: Option<String>,
     pub bedrock: BedrockSettings,
+    /// 料金の表示（為替レート・単価）。
+    pub pricing: PricingSettings,
     /// 1 ファイルあたりの制限時間（秒）。
     pub timeout_secs: u64,
     /// LLM に送る本文の最大文字数。
@@ -137,6 +148,7 @@ impl Default for ConnectionSettings {
             model: None,
             effort: None,
             bedrock: BedrockSettings::default(),
+            pricing: PricingSettings::default(),
             timeout_secs: 120,
             max_chars: 6000,
             max_images: 2,
@@ -144,6 +156,38 @@ impl Default for ConnectionSettings {
             defaults: ProviderDefaults::default(),
         }
     }
+}
+
+impl ConnectionSettings {
+    /// 前の版の保存形式を整える（Bedrock の欄にあった為替レート・単価を `pricing` へ移す）。
+    pub fn migrate(&mut self) {
+        if let Some(rate) = self.bedrock.usd_jpy.take() {
+            if rate > 0.0 && rate <= 10_000.0 {
+                self.pricing.usd_jpy = rate;
+            }
+        }
+        if let Some(prices) = self.bedrock.prices.take() {
+            if self.pricing.prices.is_empty() {
+                self.pricing.prices = prices.into_iter().filter_map(migrate_old_price).collect();
+            }
+        }
+    }
+}
+
+/// 前の版の単価を整える。前の版は片方だけ入力すると、もう片方に初期値（無ければ 0）を補って保存していた。
+/// 初期値と同じ値は空欄（初期値を使う）に戻し、初期値の無い欄の 0 も補ったものとみなして空欄にする
+/// （0 のまま残すと、その分が無料として計算されてしまう）。
+fn migrate_old_price(mut price: ModelPrice) -> Option<ModelPrice> {
+    let default = crate::llm::default_prices(std::slice::from_ref(&price.model_id)).pop().flatten();
+    let clean = |value: Option<f64>, default: Option<f64>| match (value, default) {
+        (Some(v), Some(d)) if (v - d).abs() < 1e-9 => None,
+        (Some(0.0), None) => None,
+        (value, _) => value,
+    };
+    price.input_usd = clean(price.input_usd, default.as_ref().and_then(|d| d.input_usd));
+    price.output_usd = clean(price.output_usd, default.as_ref().and_then(|d| d.output_usd));
+    price.cache_read_usd = None;
+    (price.input_usd.is_some() || price.output_usd.is_some()).then_some(price)
 }
 
 /// アダプターから取得したモデルと推論強度の選択肢。
@@ -405,13 +449,34 @@ mod tests {
             value,
             serde_json::json!({"status": "failed", "fileId": "f1", "message": "x", "usage": {
                 "model": "m", "calls": 2, "inputTokens": 10, "outputTokens": 3,
-                "cacheWriteTokens": 0, "cacheReadTokens": 0, "usd": 0.5
+                "cacheWriteTokens": 0, "cacheReadTokens": 0, "usd": 0.5, "apiEquivalent": false
             }})
         );
         // 前の版の設定（為替レートなし）を読むと、既定の 160 円になる。
-        let old: BedrockSettings = serde_json::from_str(r#"{"profile":"p","region":"r","modelIds":["m"]}"#).unwrap();
-        assert_eq!(old.usd_jpy, 160.0);
-        assert!(old.prices.is_empty());
+        let mut old: ConnectionSettings = serde_json::from_str(r#"{"bedrock":{"profile":"p","region":"r","modelIds":["m"]}}"#).unwrap();
+        old.migrate();
+        assert_eq!(old.pricing.usd_jpy, 160.0);
+        assert!(old.pricing.prices.is_empty());
+        // dev14〜15 の形（Bedrock の欄の為替レート・単価）は pricing へ移し、Bedrock の欄には保存しない。
+        let mut old: ConnectionSettings = serde_json::from_str(
+            r#"{"bedrock":{"profile":"p","usdJpy":150,"prices":[
+                {"modelId":"m","inputUsd":1,"outputUsd":2},
+                {"modelId":"n","inputUsd":0,"outputUsd":3},
+                {"modelId":"global.anthropic.claude-opus-5-5","inputUsd":4,"outputUsd":25},
+                {"modelId":"global.anthropic.claude-sonnet-5-5","inputUsd":2,"outputUsd":10}]}}"#,
+        )
+        .unwrap();
+        old.migrate();
+        assert_eq!(old.pricing.usd_jpy, 150.0);
+        let prices = &old.pricing.prices;
+        assert_eq!(prices.len(), 3, "{prices:?}");
+        assert_eq!((prices[0].input_usd, prices[0].output_usd), (Some(1.0), Some(2.0)));
+        // 初期値の無いモデルの 0 は、前の版が補った値とみなして空欄に戻す。
+        assert_eq!((prices[1].input_usd, prices[1].output_usd), (None, Some(3.0)));
+        // 初期値と同じ欄は空欄（初期値）に戻し、初期値と同じだけの行は消す。
+        assert_eq!((prices[2].input_usd, prices[2].output_usd), (None, Some(25.0)));
+        let saved = serde_json::to_value(&old).unwrap();
+        assert!(saved["bedrock"].get("usdJpy").is_none() && saved["bedrock"].get("prices").is_none());
         let merged = TokenUsage::merge(
             Some(TokenUsage { calls: 1, input_tokens: 5, usd: Some(0.1), ..Default::default() }),
             Some(TokenUsage { calls: 1, input_tokens: 7, usd: None, ..Default::default() }),

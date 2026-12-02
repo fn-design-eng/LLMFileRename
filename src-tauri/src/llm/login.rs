@@ -98,9 +98,32 @@ pub(crate) async fn run_cli_raw<V: AsRef<std::ffi::OsStr>>(
     removed_env: &[&str],
     set_env: &[(&str, V)],
 ) -> Result<RawOutput, String> {
+    // npm で入れた claude・codex は .cmd なので cmd.exe 経由で起動する（引数は固定の文字だけ）。
     let mut command = Command::new("cmd.exe");
-    hide_console(&mut command);
     command.args(["/d", "/c", program]).args(args);
+    run_command(command, program, removed_env, set_env).await
+}
+
+/// 実行ファイル（aws.exe など）を、シェルを通さずに直接起動する。設定の値（プロファイル名など）を
+/// 引数に入れるときはこちらを使う（cmd.exe に解釈させない）。
+pub(crate) async fn run_exe_raw<V: AsRef<std::ffi::OsStr>>(
+    program: &str,
+    args: &[&str],
+    removed_env: &[&str],
+    set_env: &[(&str, V)],
+) -> Result<RawOutput, String> {
+    let mut command = Command::new(program);
+    command.args(args);
+    run_command(command, program, removed_env, set_env).await
+}
+
+async fn run_command<V: AsRef<std::ffi::OsStr>>(
+    mut command: Command,
+    program: &str,
+    removed_env: &[&str],
+    set_env: &[(&str, V)],
+) -> Result<RawOutput, String> {
+    hide_console(&mut command);
     for variable in removed_env {
         command.env_remove(variable);
     }
@@ -223,6 +246,9 @@ pub(crate) fn validate_bedrock(settings: &ConnectionSettings) -> Result<(), Stri
     let bedrock = &settings.bedrock;
     if bedrock.profile.trim().is_empty() {
         return Err("AWS プロファイル名を入力してください。".into());
+    }
+    if !super::bedrock::valid_profile(bedrock.profile.trim()) {
+        return Err("AWS プロファイル名に使えない文字が含まれています（英数字と ._-+@=,/ のみ。先頭に - は使えません）。".into());
     }
     if bedrock.region.trim().is_empty() {
         return Err("AWS リージョンを入力してください（例: ap-northeast-1）。".into());

@@ -39,6 +39,7 @@ export const api = {
   loadModels: (settings: ConnectionSettings) => invoke<CachedCatalog>("load_models", { settings }),
   cachedModels: (settings: ConnectionSettings) => invoke<CachedCatalog | null>("cached_models", { settings }),
   defaultPrices: (modelIds: string[]) => invoke<(ModelPrice | null)[]>("default_prices", { modelIds }),
+  claudePriceModels: () => invoke<string[]>("claude_price_models"),
   addPaths: (paths: string[], recursive: boolean) =>
     invoke<FileEntry[]>("add_paths", { paths, recursive }),
   startProposals: (files: FileEntry[], reserved: RenameRequest[], preset: RulePreset, settings: ConnectionSettings) =>

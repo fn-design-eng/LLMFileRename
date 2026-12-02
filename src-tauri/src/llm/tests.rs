@@ -214,6 +214,8 @@ async fn live_propose(settings: ConnectionSettings) -> RawProposal {
         .propose(ProposalInput { prompt, images: Vec::new(), visual: None, label: String::new() }, &CancellationToken::new())
         .await
         .expect("propose");
+    let usage = agent.take_usage();
+    println!("LIVE usage: {usage:?}");
     agent.shutdown().await;
     // 後片付け（別スレッド）が終わるのを待ってから、会話の記録が残っていないことを確かめる。
     tokio::time::sleep(Duration::from_secs(4)).await;

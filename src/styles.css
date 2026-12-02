@@ -1028,7 +1028,15 @@ label.check > input[type="checkbox"] {
 }
 .price-table th:nth-child(n + 2),
 .price-table td:nth-child(n + 2) {
-  width: 90px;
+  width: 80px;
+}
+.price-table th:nth-child(4),
+.price-table td:nth-child(4) {
+  width: 100px;
+}
+.price-table th.section {
+  color: inherit;
+  padding-top: 4px;
 }
 .price-table td {
   padding: 1px 4px;

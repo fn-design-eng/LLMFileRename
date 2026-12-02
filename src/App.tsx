@@ -414,7 +414,7 @@ function Shell({ initial }: { initial: AppState }) {
           onKeyDown={onSplitKey}
         />
         <div className="detail-area" style={{ height: detailHeight }}>
-          <DetailPane usdJpy={settings.bedrock.usdJpy} row={detailRow} issues={detailRow ? list.issueMap.get(detailRow.file.id) : undefined} selectedCount={selectedCount} />
+          <DetailPane usdJpy={settings.pricing.usdJpy} row={detailRow} issues={detailRow ? list.issueMap.get(detailRow.file.id) : undefined} selectedCount={selectedCount} />
         </div>
       </div>
 
@@ -431,8 +431,8 @@ function Shell({ initial }: { initial: AppState }) {
         </div>
         <div className="sb-panel">推論強度: {runEffort ?? "既定"}</div>
         {list.runUsage.calls > 0 && (
-          <div className="sb-panel" title="今回の実行の Bedrock 使用量と概算料金（目安）">
-            {runTotalText(list.runUsage, settings.bedrock.usdJpy)}
+          <div className="sb-panel" title="今回の実行のトークン使用量と料金（目安）">
+            {runTotalText(list.runUsage, settings.pricing.usdJpy)}
           </div>
         )}
         <div className="sb-panel">v{initial.version}</div>
