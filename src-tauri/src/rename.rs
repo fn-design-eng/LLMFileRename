@@ -441,6 +441,12 @@ pub fn push_history(path: &Path, batch: RenameBatch) -> Result<(), String> {
 pub fn record_undo(path: &Path, id: &str, restored: &[String], moved: &[(String, String)]) -> Result<(), String> {
     let mut history = load_history(path);
     if let Some(batch) = history.iter_mut().find(|b| b.id == id) {
+        if batch.entries.iter().all(|pair| restored.contains(&pair.to)) {
+            // すべて戻せた処理は、内訳を残したまま「元に戻し済み」にする（履歴で何を戻したか見られるように）。
+            batch.undone = true;
+            return crate::settings::write_json(path, &history);
+        }
+        // 一部だけ戻せた場合は、戻せたものを外す（残りは原因を解消してから再び戻せる）。
         batch.entries.retain(|pair| !restored.contains(&pair.to));
         for pair in &mut batch.entries {
             if let Some((_, temp)) = moved.iter().find(|(to, _)| *to == pair.to) {
@@ -633,7 +639,9 @@ mod tests {
         assert!(dir.path().join("x.pdf").is_file() && dir.path().join("y.pdf").is_file());
         let restored = report.restored;
         record_undo(&history_path, &batch.id, &restored, &[]).unwrap();
-        assert!(load_history(&history_path)[0].undone);
+        // すべて戻せたら、内訳を残したまま元に戻し済みにする
+        let done = load_history(&history_path).remove(0);
+        assert!(done.undone && done.entries.len() == batch.entries.len());
     }
 
     #[test]

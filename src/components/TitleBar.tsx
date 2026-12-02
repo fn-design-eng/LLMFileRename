@@ -55,7 +55,9 @@ export default function TitleBar({ ruleName }: { ruleName: string }) {
   ];
 
   return (
-    <div className={`titlebar${active ? "" : " inactive"}`} data-tauri-drag-region onDoubleClick={toggleMax}>
+    // ドラッグ領域のダブルクリックによる最大化・元のサイズへの切り替えは Tauri が行う
+    // （core:window:allow-internal-toggle-maximize）。
+    <div className={`titlebar${active ? "" : " inactive"}`} data-tauri-drag-region>
       <button
         type="button"
         className="tt-icon"

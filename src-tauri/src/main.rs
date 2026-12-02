@@ -697,10 +697,20 @@ mod pipeline_tests {
         let mut entries = Vec::new();
         collect(Path::new(&path), false, true, &mut entries);
         let file = entries.pop().expect("ファイルがありません");
-        let settings = ConnectionSettings {
-            model: Some("sonnet".into()),
-            effort: Some("medium".into()),
-            ..ConnectionSettings::default()
+        // LLMFR_DEBUG_PROVIDER=chatgpt で ChatGPT サブスク（Codex）を使う（既定は Claude サブスク）。
+        let settings = if std::env::var("LLMFR_DEBUG_PROVIDER").is_ok_and(|v| v == "chatgpt") {
+            ConnectionSettings {
+                provider: model::Provider::ChatGptSubscription,
+                model: Some("gpt-6-luna".into()),
+                effort: Some("medium".into()),
+                ..ConnectionSettings::default()
+            }
+        } else {
+            ConnectionSettings {
+                model: Some("sonnet".into()),
+                effort: Some("medium".into()),
+                ..ConnectionSettings::default()
+            }
         };
         let options = extract::ExtractOptions { max_chars: settings.max_chars, max_images: settings.max_images, pdfium_dll: None };
         let content = extract_file(&file, options).await;
@@ -717,7 +727,13 @@ mod pipeline_tests {
         let mut agent = llm::Agent::start(&settings).await.expect("start");
         let visual_options = extract::ExtractOptions { max_chars: 0, max_images: settings.max_images, pdfium_dll: None };
         let visual = extract::visual_source(&file, &visual_options).map(Arc::new);
-        let prompt = rules::build_prompt_with_names(&preset, &file, &content, None, views_of(visual.as_deref()));
+        let mut prompt = rules::build_prompt_with_names(&preset, &file, &content, None, views_of(visual.as_deref()));
+        // 確認用: LLMFR_DEBUG_APPEND の文を指示文の最後に足す（ツールの動作確認など）。
+        if let Ok(extra) = std::env::var("LLMFR_DEBUG_APPEND") {
+            prompt.push_str(&format!("
+{extra}
+"));
+        }
         let input = llm::ProposalInput { prompt, images: content.images.clone(), visual };
         let result = agent.propose(input, &CancellationToken::new()).await;
         agent.shutdown().await;
