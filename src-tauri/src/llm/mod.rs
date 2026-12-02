@@ -2,9 +2,11 @@
 //!
 //! 経路: 本アプリ → ACP（stdio JSON-RPC）→ アダプター（Claude / Codex）→ LLM
 //!       → MCP（ループバック HTTP、Bearer トークン）→ 本アプリ。
+//! Amazon Bedrock だけは、本アプリから InvokeModel を直接呼び、ツールの往復も本アプリで行う（`bedrock.rs`）。
 #![allow(dead_code)]
 
 mod acp;
+mod bedrock;
 mod codexhome;
 mod login;
 mod mcp;
@@ -77,6 +79,15 @@ pub(crate) async fn load_models_with(settings: &ConnectionSettings, launch: &Lau
     Ok(catalog)
 }
 
+/// 保存済みのモデル一覧を返す前に整える（前の版で保存した Bedrock の一覧には推論強度の選択肢が無い）。
+pub fn refresh_cached_catalog(provider: Provider, catalog: &mut ModelCatalog) {
+    if provider == Provider::ClaudeBedrock {
+        for model in &mut catalog.models {
+            model.efforts = models::bedrock_efforts();
+        }
+    }
+}
+
 /// 起動前の関門: サブスク（または設定済みの Bedrock）でなければ起動しない。
 async fn ensure_login(settings: &ConnectionSettings, launch: &Launch) -> Result<(), String> {
     if !launch.check_login {
@@ -105,7 +116,10 @@ impl Agent {
 
     pub(crate) async fn start_with(settings: &ConnectionSettings, launch: Launch) -> Result<Agent, String> {
         if settings.provider == Provider::ClaudeBedrock {
+            // Bedrock は Rust から直接呼ぶ（アダプターは起動しない）。
             login::validate_bedrock(settings)?;
+            ensure_login(settings, &launch).await?;
+            return Ok(Agent { settings: settings.clone(), launch, connection: None });
         }
         ensure_login(settings, &launch).await?;
         let connection = Connection::spawn(settings, &launch).await?;
@@ -113,17 +127,15 @@ impl Agent {
     }
 
     /// 1 ファイル分。新しいセッションを開き、専用の MCP サーバーを渡して、
-    /// `propose_filename` が呼ばれるのを待つ。
+    /// `propose_filename` が呼ばれるのを待つ（Bedrock は直接呼んでツールの往復を行う）。
     pub async fn propose(&mut self, input: ProposalInput, cancel: &CancellationToken) -> Result<RawProposal, String> {
         let limit = Duration::from_secs(self.settings.timeout_secs.max(1));
-        let endpoint = ProposalEndpoint::start(input.visual.clone()).await?;
-        let outcome = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => Outcome::Cancelled,
-            result = timeout(limit, self.run(&endpoint, &input)) => match result {
-                Ok(result) => Outcome::Done(result),
-                Err(_) => Outcome::TimedOut,
-            },
+        let outcome = if self.settings.provider == Provider::ClaudeBedrock {
+            let settings = self.settings.clone();
+            guard(cancel, limit, bedrock::propose(&settings, &input)).await
+        } else {
+            let endpoint = ProposalEndpoint::start(input.visual.clone()).await?;
+            guard(cancel, limit, self.run(&endpoint, &input)).await
         };
         match outcome {
             Outcome::Done(Ok(proposal)) => Ok(proposal),
@@ -185,6 +197,22 @@ enum Outcome {
     Done(Result<RawProposal, String>),
     Cancelled,
     TimedOut,
+}
+
+/// 中止と制限時間を見ながら待つ。
+async fn guard(
+    cancel: &CancellationToken,
+    limit: Duration,
+    work: impl std::future::Future<Output = Result<RawProposal, String>>,
+) -> Outcome {
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Outcome::Cancelled,
+        result = timeout(limit, work) => match result {
+            Ok(result) => Outcome::Done(result),
+            Err(_) => Outcome::TimedOut,
+        },
+    }
 }
 
 fn finish(proposed: mcp::Proposed, applied: &Applied, observed_models: &[String]) -> RawProposal {

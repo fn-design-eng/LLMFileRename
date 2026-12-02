@@ -10,14 +10,14 @@
 
 ## LLM の接続
 
-アプリ → ACP（Agent Client Protocol）→ LLM → MCP（Model Context Protocol）→ アプリ の経路で命名案を受け取ります。
+サブスク接続では、アプリ → ACP（Agent Client Protocol）→ LLM → MCP（Model Context Protocol）→ アプリ の経路で命名案を受け取ります。Amazon Bedrock は、アプリから直接呼び出します（Node.js・アダプターは不要です）。
 LLM に渡すのはアプリが取り出した本文と画像だけで、LLM にはファイル操作を許可しません（画像ファイル・PDF では、LLM がアプリのツールでページや一部の範囲を画像で見ることはできます。読み取りだけです）。
 
 | 接続先 | 必要なもの | 料金 |
 |---|---|---|
 | Claude サブスク | Node.js、`npm install -g @agentclientprotocol/claude-agent-acp`、Claude Code へのサインイン（`claude auth status` で確認） | サブスクの利用枠 |
 | ChatGPT サブスク | Node.js、`npm install -g @agentclientprotocol/codex-acp`、Codex CLI への ChatGPT サインイン（`codex login status` で確認） | サブスクの利用枠 |
-| Claude（Amazon Bedrock） | 上記の Claude 用アダプター、AWS CLI の SSO プロファイル（`aws sso login --profile <名前>`） | AWS の利用料 |
+| Claude（Amazon Bedrock） | AWS CLI v2 と、Bedrock を使える AWS プロファイル（SSO なら `aws sso login --profile <名前>` でログイン）。モデル ID には推論プロファイル ID（`global.anthropic.…` など）や ARN も使えます | AWS の利用料 |
 
 サブスク接続では API キーの環境変数をアダプターに渡さず、サインイン方式がサブスクであることを確認してから実行します。
 

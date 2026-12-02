@@ -7,7 +7,7 @@ use std::{path::PathBuf, sync::Once, time::{Duration, Instant}};
 use tokio_util::sync::CancellationToken;
 
 use super::*;
-use crate::model::{BedrockSettings, ConnectionSettings, Provider};
+use crate::model::{ConnectionSettings, Provider};
 
 fn mock() -> Launch {
     Launch {
@@ -171,27 +171,6 @@ async fn times_out_then_restarts_and_supports_cancellation() {
     });
     let error = agent.propose(input("stall", 0), &cancel).await.unwrap_err();
     assert_eq!(error, CANCELLED);
-    agent.shutdown().await;
-}
-
-#[tokio::test]
-async fn bedrock_environment_reaches_the_adapter() {
-    poison_env();
-    let cancel = CancellationToken::new();
-    let settings = ConnectionSettings {
-        provider: Provider::ClaudeBedrock,
-        bedrock: BedrockSettings {
-            profile: "mock-sso-profile".into(),
-            region: "us-east-1".into(),
-            model_ids: vec!["opaque-profile-17".into()],
-            small_fast_model_id: "small-profile-1".into(),
-        },
-        timeout_secs: 20,
-        ..Default::default()
-    };
-    let mut agent = Agent::start_with(&settings, mock()).await.unwrap();
-    let proposal = agent.propose(input("ok", 0), &cancel).await.unwrap();
-    assert!(proposal.reason.contains("images=0"));
     agent.shutdown().await;
 }
 
