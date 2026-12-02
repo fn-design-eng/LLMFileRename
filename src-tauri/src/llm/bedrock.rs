@@ -8,7 +8,7 @@
 //! （それ以外の呼び出しはエラーとして返す）。ファイル操作・コマンド実行の手段は渡さない。
 
 use std::{
-    sync::OnceLock,
+    sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant, SystemTime},
 };
 
@@ -18,8 +18,8 @@ use serde_json::{json, Map, Value};
 
 use super::login::{run_cli_raw, AWS_REMOVED_ENV};
 use super::mcp::{self, PAGE_TOOL, REGION_TOOL, TOOL_NAME};
-use super::{not_registered, ProposalInput, RawProposal};
-use crate::model::ConnectionSettings;
+use super::{not_registered, pricing, ProposalInput, RawProposal};
+use crate::model::{ConnectionSettings, ModelPrice, TokenUsage};
 
 /// InvokeModel の本文に入れる API の版（Bedrock の全 Claude モデルで使える値）。
 const ANTHROPIC_VERSION: &str = "bedrock-2023-05-31";
@@ -328,67 +328,89 @@ fn first_message(input: &ProposalInput) -> Value {
 const MAX_TURNS: usize = crate::extract::MAX_VIEW_CALLS as usize + 4;
 
 /// 1 ファイル分の命名案を得る。中止・制限時間は呼び出し側（Agent::propose）で扱う。
-pub(crate) async fn propose(settings: &ConnectionSettings, input: &ProposalInput) -> Result<RawProposal, String> {
+/// トークン使用量は `shared` に足していく（中止で途中で捨てられても、それまでの分が残る）。
+pub(crate) async fn propose(
+    settings: &ConnectionSettings,
+    input: &ProposalInput,
+    shared: Arc<Mutex<TokenUsage>>,
+) -> Result<RawProposal, String> {
     let model_id = super::acp::bedrock_model(settings).ok_or("Bedrock のモデル ID を 1 つ以上登録してください。")?;
     let model = model_id.as_str();
-    converse(settings, input, model, move |body| async move { invoke(settings, model, &body).await }).await
+    converse(settings, input, model, shared, move |body| async move { invoke(settings, model, &body).await }).await
 }
 
-/// 1 ファイル分のトークン使用量。手放すとき（成功・失敗・中止のどれでも）に `llmfr.log` へ 1 行残す。
-/// 残すのは数とモデル ID だけで、本文・名前は書かない。
-#[derive(Debug, Default)]
+/// 1 ファイル分のトークン使用量の数え役。手放すとき（成功・失敗・中止のどれでも）に `llmfr.log` へ 1 行残す。
+/// 残すのは数・モデル ID・概算の金額だけで、本文・名前は書かない。
 struct Usage {
     label: String,
-    model: String,
-    /// 応答を受け取った呼び出しの回数（中止で応答を待たずに終わった呼び出しは数えられない）。
-    calls: u64,
-    input: u64,
-    output: u64,
-    cache_write: u64,
-    cache_read: u64,
+    shared: Arc<Mutex<TokenUsage>>,
+    price: Option<ModelPrice>,
     outcome: &'static str,
 }
 
 impl Usage {
-    fn new(label: &str, model: &str) -> Self {
-        Self { label: label.to_owned(), model: model.to_owned(), outcome: "中断", ..Self::default() }
+    fn new(label: &str, model: &str, price: Option<ModelPrice>, shared: Arc<Mutex<TokenUsage>>) -> Self {
+        if let Ok(mut usage) = shared.lock() {
+            usage.model = model.to_owned();
+        }
+        Self { label: label.to_owned(), shared, price, outcome: "中断" }
     }
 
     /// 応答の `usage` を足す。
-    fn add(&mut self, usage: &Value) {
-        let n = |key: &str| usage[key].as_u64().unwrap_or(0);
-        self.calls += 1;
-        self.input += n("input_tokens");
-        self.output += n("output_tokens");
-        self.cache_write += n("cache_creation_input_tokens");
-        self.cache_read += n("cache_read_input_tokens");
+    fn add(&mut self, reported: &Value) {
+        let n = |key: &str| reported[key].as_u64().unwrap_or(0);
+        if let Ok(mut usage) = self.shared.lock() {
+            usage.calls += 1;
+            usage.input_tokens += n("input_tokens");
+            usage.output_tokens += n("output_tokens");
+            usage.cache_write_tokens += n("cache_creation_input_tokens");
+            usage.cache_read_tokens += n("cache_read_input_tokens");
+            usage.usd = self.price.as_ref().map(|price| pricing::cost_usd(&usage, price));
+        }
     }
 
-    fn summary(&self) -> String {
+    fn summary(&self) -> Option<String> {
+        let usage = self.shared.lock().ok()?.clone();
+        if usage.calls == 0 {
+            return None;
+        }
         let label = if self.label.is_empty() { String::new() } else { format!(" {}", self.label) };
-        format!(
-            "Bedrock 使用量{label}: 結果={} モデル={} 呼び出し={} 入力={} 出力={} キャッシュ作成={} キャッシュ読込={}",
-            self.outcome, self.model, self.calls, self.input, self.output, self.cache_write, self.cache_read
-        )
+        let cost = usage.usd.map_or_else(|| "単価未設定".to_owned(), |usd| format!("${usd:.4}"));
+        Some(format!(
+            "Bedrock 使用量{label}: 結果={} モデル={} 呼び出し={} 入力={} 出力={} キャッシュ作成={} キャッシュ読込={} 概算={cost}",
+            self.outcome,
+            usage.model,
+            usage.calls,
+            usage.input_tokens,
+            usage.output_tokens,
+            usage.cache_write_tokens,
+            usage.cache_read_tokens
+        ))
     }
 }
 
 impl Drop for Usage {
     fn drop(&mut self) {
-        if self.calls > 0 {
-            crate::log_line(&self.summary());
+        if let Some(line) = self.summary() {
+            crate::log_line(&line);
         }
     }
 }
 
 /// ツールの往復。`call` は要求の本文を受け取り、応答の本文を返す（テストでは台本の応答を返す）。
-async fn converse<F, Fut>(settings: &ConnectionSettings, input: &ProposalInput, model_id: &str, call: F) -> Result<RawProposal, String>
+async fn converse<F, Fut>(
+    settings: &ConnectionSettings,
+    input: &ProposalInput,
+    model_id: &str,
+    shared: Arc<Mutex<TokenUsage>>,
+    call: F,
+) -> Result<RawProposal, String>
 where
     F: FnMut(Value) -> Fut,
     Fut: std::future::Future<Output = Result<Value, String>>,
 {
     // 中止・制限時間でこの処理ごと捨てられたときは、「中断」のまま記録される。
-    let mut usage = Usage::new(&input.label, model_id);
+    let mut usage = Usage::new(&input.label, model_id, pricing::price_for(settings, model_id), shared);
     let result = converse_counted(settings, input, model_id, call, &mut usage).await;
     usage.outcome = if result.is_ok() { "成功" } else { "失敗" };
     result
@@ -594,7 +616,7 @@ mod tests {
         let input = ProposalInput { prompt: "p".into(), images: Vec::new(), visual: None, label: String::new() };
         let sent = std::sync::Mutex::new(Vec::new());
         let mut replies = script.into_iter();
-        let result = converse(settings, &input, "m", |body| {
+        let result = converse(settings, &input, "m", Arc::default(), |body| {
             sent.lock().unwrap().push(body);
             let reply = replies.next().ok_or_else(|| "台本の終わり".to_owned());
             async move { reply }
@@ -642,15 +664,23 @@ mod tests {
 
     #[test]
     fn usage_is_summed_per_file() {
-        let mut usage = Usage::new("f1", "global.anthropic.claude-opus-5-5");
+        let shared: Arc<Mutex<TokenUsage>> = Arc::default();
+        let price = ModelPrice { model_id: "m".into(), input_usd: 4.0, output_usd: 20.0 };
+        let mut usage = Usage::new("f1", "global.anthropic.claude-opus-5-5", Some(price), shared.clone());
         usage.add(&json!({"input_tokens": 1200, "output_tokens": 80, "cache_read_input_tokens": 5}));
-        usage.add(&json!({"input_tokens": 3400, "output_tokens": 20, "cache_creation_input_tokens": 7}));
+        usage.add(&json!({"input_tokens": 3800, "output_tokens": 20, "cache_creation_input_tokens": 7}));
         usage.add(&Value::Null);
         usage.outcome = "成功";
-        assert_eq!(
-            usage.summary(),
-            "Bedrock 使用量 f1: 結果=成功 モデル=global.anthropic.claude-opus-5-5 呼び出し=3 入力=4600 出力=100 キャッシュ作成=7 キャッシュ読込=5"
-        );
+        let line = usage.summary().unwrap();
+        assert!(line.starts_with(
+            "Bedrock 使用量 f1: 結果=成功 モデル=global.anthropic.claude-opus-5-5 呼び出し=3 入力=5000 出力=100 キャッシュ作成=7 キャッシュ読込=5 概算=$0.02"
+        ), "{line}");
+        let total = shared.lock().unwrap().clone();
+        assert_eq!((total.calls, total.input_tokens, total.output_tokens), (3, 5000, 100));
+        // 5000 × $4 + 100 × $20（100 万トークンあたり）＋ キャッシュの概算
+        assert!((total.usd.unwrap() - 0.022).abs() < 0.0001, "{:?}", total.usd);
+        let unknown = Usage::new("f2", "x", None, Arc::default());
+        assert!(unknown.summary().is_none());
     }
 
     #[tokio::test]

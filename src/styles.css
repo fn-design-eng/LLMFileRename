@@ -1015,6 +1015,32 @@ label.check > input[type="checkbox"] {
 .provider-group .bedrock-grid {
   margin: 6px 0;
 }
+.price-table {
+  width: 100%;
+  border-collapse: collapse;
+  table-layout: fixed;
+}
+.price-table th {
+  text-align: left;
+  font-weight: normal;
+  padding: 1px 4px;
+  color: var(--dim);
+}
+.price-table th:nth-child(n + 2),
+.price-table td:nth-child(n + 2) {
+  width: 90px;
+}
+.price-table td {
+  padding: 1px 4px;
+}
+.price-table td .input {
+  text-align: right;
+}
+.price-table td.break {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .provider-group .btn-row {
   min-height: 25px;
 }

@@ -1,7 +1,7 @@
 // 一覧の行モデルと、並べ替え・選択に関する純関数（画面から独立させてテストできるようにする）
 
 import { dirOf } from "./filename";
-import type { ExtractedContent, FileEntry, Proposal } from "./types";
+import type { ExtractedContent, FileEntry, Proposal, TokenUsage } from "./types";
 
 export type RowStatus =
   | "idle"
@@ -24,6 +24,8 @@ export interface Row {
   proposal?: Proposal;
   content?: ExtractedContent;
   message?: string;
+  /** Bedrock のトークン使用量（Bedrock 以外では無し） */
+  usage?: TokenUsage | null;
 }
 
 export const STATUS_LABEL: Record<RowStatus, string> = {

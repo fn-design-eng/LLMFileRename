@@ -7,6 +7,7 @@ import { MenuBar, PopupMenu, type MenuDef, type MenuEntry } from "./components/M
 import Toolbar, { type ToolAction } from "./components/Toolbar";
 import FileList from "./components/FileList";
 import DetailPane from "./components/DetailPane";
+import { runTotalText } from "./usage";
 import RulesDialog from "./components/RulesDialog";
 import SettingsDialog from "./components/SettingsDialog";
 import HistoryDialog from "./components/HistoryDialog";
@@ -413,7 +414,7 @@ function Shell({ initial }: { initial: AppState }) {
           onKeyDown={onSplitKey}
         />
         <div className="detail-area" style={{ height: detailHeight }}>
-          <DetailPane row={detailRow} issues={detailRow ? list.issueMap.get(detailRow.file.id) : undefined} selectedCount={selectedCount} />
+          <DetailPane usdJpy={settings.bedrock.usdJpy} row={detailRow} issues={detailRow ? list.issueMap.get(detailRow.file.id) : undefined} selectedCount={selectedCount} />
         </div>
       </div>
 
@@ -429,6 +430,11 @@ function Shell({ initial }: { initial: AppState }) {
           モデル: {runModel ? (catalog?.models.find((m) => m.id === runModel)?.name ?? runModel) : catalog ? "既定" : "未取得"}
         </div>
         <div className="sb-panel">推論強度: {runEffort ?? "既定"}</div>
+        {list.runUsage.calls > 0 && (
+          <div className="sb-panel" title="今回の実行の Bedrock 使用量と概算料金（目安）">
+            {runTotalText(list.runUsage, settings.bedrock.usdJpy)}
+          </div>
+        )}
         <div className="sb-panel">v{initial.version}</div>
       </div>
 

@@ -20,7 +20,7 @@ pub enum Provider {
     ChatGptSubscription,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct BedrockSettings {
     /// AWS CLI の SSO プロファイル名。
@@ -28,8 +28,68 @@ pub struct BedrockSettings {
     pub region: String,
     /// 利用を許可されたモデル ID（推論プロファイル ID・ARN も可）。
     pub model_ids: Vec<String>,
-    /// Claude Code の補助処理（タイトル生成など）に使うモデル ID。
+    /// Claude Code の補助処理（タイトル生成など）に使うモデル ID（直結にしてからは使っていない。前の設定を保つため残す）。
     pub small_fast_model_id: String,
+    /// 金額の表示に使う為替レート（1 ドルあたりの円）。
+    pub usd_jpy: f64,
+    /// 単価の上書き（モデル ID ごと）。無いモデルは初期値（`llm::pricing`）を使う。
+    pub prices: Vec<ModelPrice>,
+}
+
+impl Default for BedrockSettings {
+    fn default() -> Self {
+        Self {
+            profile: String::new(),
+            region: String::new(),
+            model_ids: Vec::new(),
+            small_fast_model_id: String::new(),
+            usd_jpy: 160.0,
+            prices: Vec::new(),
+        }
+    }
+}
+
+/// モデルの単価（100 万トークンあたりのドル）。
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ModelPrice {
+    pub model_id: String,
+    pub input_usd: f64,
+    pub output_usd: f64,
+}
+
+/// 1 ファイル分のトークン使用量（Bedrock）。
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct TokenUsage {
+    pub model: String,
+    /// 応答を受け取った呼び出しの回数。
+    pub calls: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_write_tokens: u64,
+    pub cache_read_tokens: u64,
+    /// 概算の金額（ドル）。単価が分からないモデルは None。
+    pub usd: Option<f64>,
+}
+
+impl TokenUsage {
+    /// 聞き直しの分などを足し合わせる。金額は両方わかるときだけ足す。
+    pub fn merge(total: Option<TokenUsage>, more: Option<TokenUsage>) -> Option<TokenUsage> {
+        match (total, more) {
+            (None, more) => more,
+            (total, None) => total,
+            (Some(a), Some(b)) => Some(TokenUsage {
+                model: if a.model.is_empty() { b.model } else { a.model },
+                calls: a.calls + b.calls,
+                input_tokens: a.input_tokens + b.input_tokens,
+                output_tokens: a.output_tokens + b.output_tokens,
+                cache_write_tokens: a.cache_write_tokens + b.cache_write_tokens,
+                cache_read_tokens: a.cache_read_tokens + b.cache_read_tokens,
+                usd: a.usd.zip(b.usd).map(|(x, y)| x + y),
+            }),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -274,8 +334,8 @@ pub struct Proposal {
 pub enum FileProgress {
     Extracting { file_id: String },
     Waiting { file_id: String },
-    Proposed { file_id: String, proposal: Proposal, content: ExtractedContent },
-    Failed { file_id: String, message: String },
+    Proposed { file_id: String, proposal: Proposal, content: ExtractedContent, usage: Option<TokenUsage> },
+    Failed { file_id: String, message: String, usage: Option<TokenUsage> },
 }
 
 /// 実行する 1 件のリネーム（画面で編集・承認したもの）。
@@ -334,12 +394,30 @@ mod tests {
     /// 画面（src/types.ts）が期待する JSON の形になっているか。
     #[test]
     fn progress_event_uses_camel_case_fields() {
+        let usage = TokenUsage { model: "m".into(), calls: 2, input_tokens: 10, output_tokens: 3, usd: Some(0.5), ..Default::default() };
         let value = serde_json::to_value(FileProgress::Failed {
             file_id: "f1".into(),
             message: "x".into(),
+            usage: Some(usage),
         })
         .unwrap();
-        assert_eq!(value, serde_json::json!({"status": "failed", "fileId": "f1", "message": "x"}));
+        assert_eq!(
+            value,
+            serde_json::json!({"status": "failed", "fileId": "f1", "message": "x", "usage": {
+                "model": "m", "calls": 2, "inputTokens": 10, "outputTokens": 3,
+                "cacheWriteTokens": 0, "cacheReadTokens": 0, "usd": 0.5
+            }})
+        );
+        // 前の版の設定（為替レートなし）を読むと、既定の 160 円になる。
+        let old: BedrockSettings = serde_json::from_str(r#"{"profile":"p","region":"r","modelIds":["m"]}"#).unwrap();
+        assert_eq!(old.usd_jpy, 160.0);
+        assert!(old.prices.is_empty());
+        let merged = TokenUsage::merge(
+            Some(TokenUsage { calls: 1, input_tokens: 5, usd: Some(0.1), ..Default::default() }),
+            Some(TokenUsage { calls: 1, input_tokens: 7, usd: None, ..Default::default() }),
+        )
+        .unwrap();
+        assert_eq!((merged.calls, merged.input_tokens, merged.usd), (2, 12, None));
         let defaults = serde_json::to_value(ProviderDefaults::default()).unwrap();
         for provider in [Provider::ClaudeSubscription, Provider::ClaudeBedrock, Provider::ChatGptSubscription] {
             let key = serde_json::to_value(provider).unwrap();
