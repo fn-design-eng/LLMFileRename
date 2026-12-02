@@ -30,7 +30,7 @@ use super::{
     },
     models::{find_option, option_value, option_values, split_model_id},
 };
-use crate::model::{ConnectionSettings, Provider};
+use crate::model::{ConnectionSettings, Provider, TokenUsage};
 
 const START_TIMEOUT: Duration = Duration::from_secs(40);
 pub(crate) const CANCELLED: &str = "命名案の作成を中止しました。";
@@ -235,6 +235,8 @@ pub(crate) struct Observed {
     pub models: Vec<String>,
     pub last_text: String,
     pub rejected: Vec<String>,
+    /// 直前のターンでアダプターが報告したトークン使用量（モデルごと。金額はまだ入れない）。
+    pub usage: Vec<TokenUsage>,
     /// tool_call 通知で知った、ツール呼び出し ID → 表示名（権限要求に名前が載らないアダプター向け）。
     /// tool_call 通知で分かった、呼び出しごとのツールの情報（権限要求の判定用）。
     tool_titles: std::collections::HashMap<String, ToolSeen>,
@@ -731,9 +733,11 @@ impl Connection {
         for image in images {
             content.push(json!({"type": "image", "mimeType": "image/png", "data": STANDARD.encode(image)}));
         }
+        self.observed.usage.clear();
         let response = self
             .request("session/prompt", json!({"sessionId": session, "prompt": content}))
             .await?;
+        self.observed.usage = prompt_usage(&response);
         Ok(response["stopReason"].as_str().unwrap_or("").to_owned())
     }
 
@@ -768,6 +772,44 @@ impl Drop for Connection {
         if !self.cleaned || self.lease.is_some() {
             kill_and_cleanup(self.pid, self.root.clone(), self.lease.take(), self.adapter == Adapter::Claude);
         }
+    }
+}
+
+/// `session/prompt` の応答からトークン使用量を読む（モデルごと）。
+///
+/// どちらのアダプターも `_meta.quota.model_usage`（モデルごとの内訳。Claude はサブエージェント・内部処理も
+/// 含む）を返すので、それを優先する。無ければ `usage`（モデル名なし）を使う。入力はキャッシュ分を除いた数。
+/// キャッシュ作成の名前は Claude が `cachedWriteTokens`、Codex が `cacheWriteInputTokens`。
+pub(crate) fn prompt_usage(response: &Value) -> Vec<TokenUsage> {
+    let count = |v: &Value, keys: &[&str]| keys.iter().find_map(|k| v[*k].as_u64()).unwrap_or(0);
+    let read = |model: &str, v: &Value| TokenUsage {
+        model: model.chars().take(200).filter(|c| !c.is_control()).collect(),
+        calls: 1,
+        input_tokens: count(v, &["inputTokens"]),
+        output_tokens: count(v, &["outputTokens"]),
+        cache_write_tokens: count(v, &["cachedWriteTokens", "cacheWriteInputTokens"]),
+        cache_read_tokens: count(v, &["cachedReadTokens", "cachedInputTokens"]),
+        usd: None,
+        api_equivalent: true,
+    };
+    let used = |u: &TokenUsage| u.input_tokens + u.output_tokens + u.cache_read_tokens + u.cache_write_tokens > 0;
+    let rows: Vec<TokenUsage> = response["_meta"]["quota"]["model_usage"]
+        .as_array()
+        .map(|rows| {
+            rows.iter()
+                .filter_map(|row| Some(read(row["model"].as_str()?, &row["token_count"])))
+                .filter(used)
+                .collect()
+        })
+        .unwrap_or_default();
+    if !rows.is_empty() {
+        return rows;
+    }
+    let total = read("", &response["usage"]);
+    if used(&total) {
+        vec![total]
+    } else {
+        Vec::new()
     }
 }
 
@@ -933,6 +975,33 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn prompt_usage_reads_both_adapters() {
+        // Claude: モデルごとの内訳（[1m] 付きの名前のまま。単価を引くときに外す）。
+        let claude = json!({"stopReason": "end_turn",
+            "usage": {"inputTokens": 10, "outputTokens": 5, "cachedReadTokens": 100, "cachedWriteTokens": 20},
+            "_meta": {"quota": {"model_usage": [
+                {"model": "claude-opus-5-5[1m]", "token_count": {"inputTokens": 10, "outputTokens": 5, "cachedInputTokens": 100, "cachedWriteTokens": 20}},
+                {"model": "claude-haiku-5-5", "token_count": {"inputTokens": 3, "outputTokens": 1}},
+                {"model": "idle", "token_count": {"inputTokens": 0}}
+            ]}}});
+        let rows = prompt_usage(&claude);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].model, "claude-opus-5-5[1m]");
+        assert_eq!((rows[0].input_tokens, rows[0].output_tokens, rows[0].cache_read_tokens, rows[0].cache_write_tokens), (10, 5, 100, 20));
+        assert!(rows[0].api_equivalent && rows[0].usd.is_none());
+        // Codex: キャッシュ作成の名前が違う。
+        let codex = json!({"_meta": {"quota": {"model_usage": [
+            {"model": "gpt-x", "token_count": {"inputTokens": 7, "cachedInputTokens": 9, "cacheWriteInputTokens": 2, "outputTokens": 4}}
+        ]}}});
+        let rows = prompt_usage(&codex);
+        assert_eq!((rows[0].cache_read_tokens, rows[0].cache_write_tokens), (9, 2));
+        // 内訳が無ければ usage（モデル名なし）。何も無ければ空。
+        let plain = json!({"usage": {"inputTokens": 1, "outputTokens": 2}});
+        assert_eq!(prompt_usage(&plain)[0].model, "");
+        assert!(prompt_usage(&json!({"stopReason": "end_turn"})).is_empty());
+    }
 
     #[test]
     fn removes_only_empty_folders() {

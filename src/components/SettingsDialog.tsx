@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { api, errorMessage } from "../api";
 import type { CachedCatalog, ConnectionSettings, ModelPrice, Provider } from "../types";
 import { Dialog, type MessageSpec } from "./Dialog";
@@ -31,11 +31,13 @@ function parseUsdJpy(text: string): number | null {
   return Number.isFinite(v) && v > 0 && v <= USDJPY_MAX ? v : null;
 }
 
-/** 単価欄の入力文字（空欄は上書きなし） */
+/** 単価欄の入力文字（空欄は初期値を使う） */
 interface PriceText {
   inp: string;
   out: string;
+  cache: string;
 }
+const EMPTY_PRICE_TEXT: PriceText = { inp: "", out: "", cache: "" };
 
 /** 単価欄の文字を数値にする。空欄は "empty"、0 以上の数値でなければ "invalid"。 */
 function parsePrice(text: string): number | "empty" | "invalid" {
@@ -44,11 +46,19 @@ function parsePrice(text: string): number | "empty" | "invalid" {
   return Number.isFinite(v) && v >= 0 ? v : "invalid";
 }
 
-/** 保存済みの上書き単価を、入力欄の文字にする。 */
-function priceTextsFrom(prices: ModelPrice[]): Record<string, PriceText> {
-  const m: Record<string, PriceText> = {};
-  for (const p of prices) m[p.modelId.trim()] = { inp: String(p.inputUsd), out: String(p.outputUsd) };
+const numText = (v: number | null | undefined): string => (v === null || v === undefined ? "" : String(v));
+
+/** 保存済みの上書き単価を、入力欄の文字にする（モデル ID が constructor などでも壊れないよう Map で持つ）。 */
+function priceTextsFrom(prices: ModelPrice[]): Map<string, PriceText> {
+  const m = new Map<string, PriceText>();
+  for (const p of prices) {
+    m.set(p.modelId.trim(), { inp: numText(p.inputUsd), out: numText(p.outputUsd), cache: numText(p.cacheReadUsd) });
+  }
   return m;
+}
+
+function priceTextInvalid(t: PriceText | undefined): boolean {
+  return t !== undefined && [t.inp, t.out, t.cache].some((x) => parsePrice(x) === "invalid");
 }
 
 function NumRow(props: {
@@ -109,27 +119,58 @@ export default function SettingsDialog(props: Props) {
   // モデル ID 欄は入力中の文字をそのまま持つ（毎回整形すると、行末の改行が消えて次の行を入力できない）。
   const [modelIdsText, setModelIdsText] = useState(props.settings.bedrock.modelIds.join("\n"));
   // 為替レート・単価欄も入力中の文字をそのまま持つ（毎回整形すると入力しづらい）。
-  const [usdJpyText, setUsdJpyText] = useState(String(props.settings.bedrock.usdJpy ?? DEFAULT_USDJPY));
-  const [priceTexts, setPriceTexts] = useState<Record<string, PriceText>>(() => priceTextsFrom(props.settings.bedrock.prices ?? []));
-  // 登録されたモデルごとの初期の単価（null は初期値なし）。取得中は前の値を残す（表がちらつかないように）。
-  const [defPrices, setDefPrices] = useState<Record<string, ModelPrice | null>>({});
+  const [usdJpyText, setUsdJpyText] = useState(String(props.settings.pricing?.usdJpy ?? DEFAULT_USDJPY));
+  const [priceTexts, setPriceTexts] = useState<Map<string, PriceText>>(() => priceTextsFrom(props.settings.pricing?.prices ?? []));
+  // モデルごとの初期の単価（null は初期値なし）。取得中は前の値を残す（表がちらつかないように）。
+  const [defPrices, setDefPrices] = useState<Map<string, ModelPrice | null>>(() => new Map());
+  const [claudeModels, setClaudeModels] = useState<string[]>([]);
   const modelIds = useMemo(() => Array.from(new Set(parseModelIds(modelIdsText))), [modelIdsText]);
-  const modelIdsKey = modelIds.join("\n");
+  const chatGptModels = catalogs.chatGptSubscription?.catalog.models;
+  const chatGptIds = useMemo(() => Array.from(new Set((chatGptModels ?? []).map((m) => m.id.trim()).filter(Boolean))), [chatGptModels]);
+  // Claude サブスクの行: 初期値のあるモデル ＋ モデル一覧にある正式名 ＋ 保存済みの上書き ＋ 利用者が追加したもの。
+  // （アダプターが新しいモデルを報告しても、単価を入れる行を作れるように）
+  const [addedClaude, setAddedClaude] = useState<string[]>([]);
+  const [newClaude, setNewClaude] = useState("");
+  const claudeCatalog = catalogs.claudeSubscription?.catalog.models;
+  const claudeRows = useMemo(() => {
+    const fromCatalog = (claudeCatalog ?? []).map((m) => m.id.split("[")[0].trim()).filter((id) => id.startsWith("claude-"));
+    const saved = (props.settings.pricing?.prices ?? []).map((p) => p.modelId.trim()).filter((id) => id.startsWith("claude-"));
+    return Array.from(new Set([...claudeModels, ...fromCatalog, ...saved, ...addedClaude]));
+  }, [claudeModels, claudeCatalog, props.settings.pricing, addedClaude]);
+  const addClaudeRow = () => {
+    const id = newClaude.trim();
+    if (id === "" || claudeRows.includes(id)) return;
+    setAddedClaude((cur) => [...cur, id]);
+    setNewClaude("");
+  };
+  const defIds = useMemo(() => Array.from(new Set([...modelIds, ...claudeRows])), [modelIds, claudeRows]);
+  const defIdsKey = defIds.join("\n");
 
-  // モデル ID の一覧が変わったら（入力が落ち着いてから）初期の単価を取り直す。
   useEffect(() => {
-    if (modelIds.length === 0) return;
+    let alive = true;
+    api
+      .claudePriceModels()
+      .then((list) => {
+        if (alive) setClaudeModels(list);
+      })
+      .catch(() => undefined);
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  // モデル名の一覧が変わったら（入力が落ち着いてから）初期の単価を取り直す。
+  useEffect(() => {
+    if (defIds.length === 0) return;
     let alive = true;
     const t = window.setTimeout(() => {
       api
-        .defaultPrices(modelIds)
+        .defaultPrices(defIds)
         .then((list) => {
           if (!alive) return;
           setDefPrices((cur) => {
-            const next = { ...cur };
-            modelIds.forEach((id, i) => {
-              next[id] = list[i] ?? null;
-            });
+            const next = new Map(cur);
+            defIds.forEach((id, i) => next.set(id, list[i] ?? null));
             return next;
           });
         })
@@ -140,16 +181,19 @@ export default function SettingsDialog(props: Props) {
       window.clearTimeout(t);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [modelIdsKey]);
+  }, [defIdsKey]);
 
   const setPriceText = (id: string, patch: Partial<PriceText>) => {
-    setPriceTexts((cur) => ({ ...cur, [id]: { ...(cur[id] ?? { inp: "", out: "" }), ...patch } }));
+    setPriceTexts((cur) => {
+      const next = new Map(cur);
+      next.set(id, { ...(cur.get(id) ?? EMPTY_PRICE_TEXT), ...patch });
+      return next;
+    });
     setDirty(true);
   };
-  const priceInvalid = modelIds.some((id) => {
-    const t = priceTexts[id];
-    return t !== undefined && (parsePrice(t.inp) === "invalid" || parsePrice(t.out) === "invalid");
-  });
+  // 表に出ているモデル（Bedrock・Claude・ChatGPT）
+  const shownIds = useMemo(() => new Set([...modelIds, ...claudeRows, ...chatGptIds]), [modelIds, claudeRows, chatGptIds]);
+  const priceInvalid = Array.from(shownIds).some((id) => priceTextInvalid(priceTexts.get(id)));
   const usdJpyValue = parseUsdJpy(usdJpyText);
 
   // 保存済みのモデル一覧を読み込む。Bedrock はプロファイル／リージョンが変わったら（入力が落ち着いてから）読み直す。
@@ -232,22 +276,20 @@ export default function SettingsDialog(props: Props) {
     usdJpyValue !== null &&
     !priceInvalid;
 
-  /** 入力欄の内容から、保存する上書き単価の一覧を作る（空欄・未登録のモデルは含めない）。 */
+  /** 入力欄の内容から、保存する上書き単価の一覧を作る。欄ごとに空欄は null（初期値を使う）。3 つとも空欄の行は含めない。
+   * 今の表に出ていないモデルの上書きは、元の設定から残す。 */
   const buildPrices = (): ModelPrice[] => {
     const out: ModelPrice[] = [];
-    for (const id of modelIds) {
-      const t = priceTexts[id];
+    for (const old of props.settings.pricing?.prices ?? []) {
+      if (!shownIds.has(old.modelId.trim())) out.push(old);
+    }
+    for (const id of shownIds) {
+      const t = priceTexts.get(id);
       if (!t) continue;
-      const a = parsePrice(t.inp);
-      const b = parsePrice(t.out);
-      if (a === "invalid" || b === "invalid" || (a === "empty" && b === "empty")) continue;
-      // 片方だけ入力したときは、もう片方を初期値で補う（初期値がなければ 0）
-      const d = defPrices[id];
-      out.push({
-        modelId: id,
-        inputUsd: a === "empty" ? (d?.inputUsd ?? 0) : a,
-        outputUsd: b === "empty" ? (d?.outputUsd ?? 0) : b,
-      });
+      const v = [t.inp, t.out, t.cache].map(parsePrice);
+      if (v.some((x) => x === "invalid") || v.every((x) => x === "empty")) continue;
+      const n = (x: number | "empty" | "invalid") => (typeof x === "number" ? x : null);
+      out.push({ modelId: id, inputUsd: n(v[0]), outputUsd: n(v[1]), cacheReadUsd: n(v[2]) });
     }
     return out;
   };
@@ -257,8 +299,8 @@ export default function SettingsDialog(props: Props) {
     try {
       // 「今回の実行で使う値」も、起動時の接続先の規定に合わせて保存する
       const d = settings.defaults[settings.provider];
-      const bedrock = { ...settings.bedrock, usdJpy: usdJpyValue ?? DEFAULT_USDJPY, prices: buildPrices() };
-      await props.onApply({ ...settings, bedrock, model: d.model, effort: d.effort });
+      const pricing = { usdJpy: usdJpyValue ?? DEFAULT_USDJPY, prices: buildPrices() };
+      await props.onApply({ ...settings, pricing, model: d.model, effort: d.effort });
       setDirty(false);
       setStatus("接続設定を保存しました。");
       return true;
@@ -274,6 +316,60 @@ export default function SettingsDialog(props: Props) {
     if (!valid || saving) return;
     if (!dirty || (await apply())) props.onClose();
   };
+
+  const renderPriceSection = (title: string, ids: string[], empty: string, noDefaults = false, extra?: ReactNode) => (
+    <>
+      <tr>
+        <th colSpan={4} className="section">
+          {title}
+        </th>
+      </tr>
+      {ids.length === 0 && empty !== "" && (
+        <tr>
+          <td colSpan={4} className="dim">
+            {empty}
+          </td>
+        </tr>
+      )}
+      {ids.map((id) => {
+        const t = priceTexts.get(id) ?? EMPTY_PRICE_TEXT;
+        const d = defPrices.get(id);
+        const ph = (v: number | null | undefined) =>
+          noDefaults ? "未設定" : d ? (v === null || v === undefined ? "未設定" : String(v)) : defPrices.has(id) ? "未設定" : "";
+        // キャッシュ読込は、初期値が無ければ入力単価の 0.1 倍で計算する（そのことを薄い文字で示す）。
+        const cachePh = () => {
+          const v = noDefaults ? null : d?.cacheReadUsd;
+          return v === null || v === undefined ? (noDefaults || defPrices.has(id) ? "入力×0.1" : "") : String(v);
+        };
+        const field = (key: keyof PriceText, label: string, dv: number | null | undefined) => (
+          <td>
+            <input
+              className="input mono"
+              type="number"
+              min={0}
+              step="any"
+              aria-label={`${id} の${label}`}
+              placeholder={key === "cache" ? cachePh() : ph(dv)}
+              value={t[key]}
+              aria-invalid={parsePrice(t[key]) === "invalid" || undefined}
+              onChange={(e) => setPriceText(id, { [key]: e.target.value })}
+            />
+          </td>
+        );
+        return (
+          <tr key={`${title}:${id}`}>
+            <td className="mono break" title={id}>
+              {id}
+            </td>
+            {field("inp", "入力単価", d?.inputUsd)}
+            {field("out", "出力単価", d?.outputUsd)}
+            {field("cache", "キャッシュ読込単価", d?.cacheReadUsd)}
+          </tr>
+        );
+      })}
+      {extra}
+    </>
+  );
 
   return (
     <Dialog
@@ -333,91 +429,6 @@ export default function SettingsDialog(props: Props) {
                       }}
                     />
                     <div className="hint">1 行に 1 つ。推論プロファイル ID や ARN も指定できます。</div>
-                  </div>
-                  <label htmlFor="b-usdjpy">為替レート</label>
-                  <div>
-                    1 ドル ={" "}
-                    <input
-                      id="b-usdjpy"
-                      className="input short"
-                      type="number"
-                      min={0}
-                      max={USDJPY_MAX}
-                      step="any"
-                      value={usdJpyText}
-                      aria-invalid={usdJpyValue === null || undefined}
-                      aria-describedby="b-usdjpy-hint"
-                      onChange={(e) => {
-                        setUsdJpyText(e.target.value);
-                        setDirty(true);
-                      }}
-                    />{" "}
-                    円{" "}
-                    <span id="b-usdjpy-hint" className={usdJpyValue === null ? "error-text" : "hint"}>
-                      {usdJpyValue === null ? `0 より大きく ${USDJPY_MAX} 以下の数値を入力してください` : "概算の円換算に使います"}
-                    </span>
-                  </div>
-                  <span id="b-prices-label">単価（100 万トークンあたり、ドル）</span>
-                  <div>
-                    <table className="price-table" aria-labelledby="b-prices-label">
-                      <thead>
-                        <tr>
-                          <th>モデル ID</th>
-                          <th>入力</th>
-                          <th>出力</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {modelIds.length === 0 && (
-                          <tr>
-                            <td colSpan={3} className="dim">
-                              モデル ID が登録されていません。
-                            </td>
-                          </tr>
-                        )}
-                        {modelIds.map((id) => {
-                          const t = priceTexts[id] ?? { inp: "", out: "" };
-                          const d = defPrices[id];
-                          const ph = (v: number | undefined) => (d ? String(v) : id in defPrices ? "未設定" : "");
-                          return (
-                            <tr key={id}>
-                              <td className="mono break" title={id}>
-                                {id}
-                              </td>
-                              <td>
-                                <input
-                                  className="input mono"
-                                  type="number"
-                                  min={0}
-                                  step="any"
-                                  aria-label={`${id} の入力単価`}
-                                  placeholder={ph(d?.inputUsd)}
-                                  value={t.inp}
-                                  aria-invalid={parsePrice(t.inp) === "invalid" || undefined}
-                                  onChange={(e) => setPriceText(id, { inp: e.target.value })}
-                                />
-                              </td>
-                              <td>
-                                <input
-                                  className="input mono"
-                                  type="number"
-                                  min={0}
-                                  step="any"
-                                  aria-label={`${id} の出力単価`}
-                                  placeholder={ph(d?.outputUsd)}
-                                  value={t.out}
-                                  aria-invalid={parsePrice(t.out) === "invalid" || undefined}
-                                  onChange={(e) => setPriceText(id, { out: e.target.value })}
-                                />
-                              </td>
-                            </tr>
-                          );
-                        })}
-                      </tbody>
-                    </table>
-                    <div className="hint">
-                      空欄は初期値（薄い文字）を使います。初期値は Claude の定価を基準にした概算で、us.・jp. などの地域限定の推論プロファイルは 1.1 倍しています。
-                    </div>
                   </div>
                 </div>
               )}
@@ -483,6 +494,89 @@ export default function SettingsDialog(props: Props) {
             </fieldset>
           );
         })}
+
+        <fieldset className="group provider-group">
+          <legend>料金の表示</legend>
+          <div className="form-grid">
+            <label htmlFor="b-usdjpy">為替レート</label>
+            <div>
+              1 ドル ={" "}
+              <input
+                id="b-usdjpy"
+                className="input short"
+                type="number"
+                min={0}
+                max={USDJPY_MAX}
+                step="any"
+                value={usdJpyText}
+                aria-invalid={usdJpyValue === null || undefined}
+                aria-describedby="b-usdjpy-hint"
+                onChange={(e) => {
+                  setUsdJpyText(e.target.value);
+                  setDirty(true);
+                }}
+              />{" "}
+              円{" "}
+              <span id="b-usdjpy-hint" className={usdJpyValue === null ? "error-text" : "hint"}>
+                {usdJpyValue === null ? `0 より大きく ${USDJPY_MAX} 以下の数値を入力してください` : "円換算に使います"}
+              </span>
+            </div>
+            <span id="b-prices-label">単価（100 万トークンあたり、ドル）</span>
+            <div>
+              <table className="price-table" aria-labelledby="b-prices-label">
+                <thead>
+                  <tr>
+                    <th>モデル</th>
+                    <th>入力</th>
+                    <th>出力</th>
+                    <th>キャッシュ読込</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {renderPriceSection("Amazon Bedrock（概算料金）", modelIds, "モデル ID が登録されていません。")}
+                  {renderPriceSection(
+                    "Claude サブスク（API 換算）",
+                    claudeRows,
+                    "",
+                    false,
+                    <tr>
+                      <td>
+                        <input
+                          className="input mono"
+                          aria-label="単価を入れる Claude のモデル名"
+                          placeholder="モデル名を追加"
+                          value={newClaude}
+                          onChange={(e) => setNewClaude(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter") {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              addClaudeRow();
+                            }
+                          }}
+                        />
+                      </td>
+                      <td colSpan={3}>
+                        <button type="button" className="btn" onClick={addClaudeRow} disabled={newClaude.trim() === "" || claudeRows.includes(newClaude.trim())}>
+                          追加
+                        </button>
+                      </td>
+                    </tr>,
+                  )}
+                  {renderPriceSection(
+                    "ChatGPT サブスク（API 換算）",
+                    chatGptIds,
+                    chatGptModels ? "モデルがありません。" : "モデル一覧が未取得です。",
+                    true,
+                  )}
+                </tbody>
+              </table>
+              <div className="hint">
+                空欄は初期値（薄い文字）を使います。サブスクの金額は、同じ量を API で使った場合の参考額で、実際の請求ではありません。ChatGPT のモデルは初期値がないので、入力と出力を入れたモデルだけ計算します。キャッシュ読込が空欄で初期値もないときは入力単価の 0.1 倍、キャッシュ作成は入力単価の 1.25 倍で計算します。Bedrock の初期値は、us.・jp. などの地域限定の推論プロファイルを 1.1 倍しています。
+              </div>
+            </div>
+          </div>
+        </fieldset>
 
         <fieldset className="group provider-group">
           <legend>処理の制限</legend>

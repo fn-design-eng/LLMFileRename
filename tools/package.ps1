@@ -1,7 +1,9 @@
-# 配布アーカイブ（zip / 7z）を作る。使い方: pwsh tools\package.ps1 [-SkipBuild] [-PdfiumDir <フォルダ>]
+# 配布アーカイブ（zip / 7z）を作る。使い方: pwsh tools\package.ps1 [-SkipBuild] [-PdfiumDir <フォルダ>] [-Replace]
+# 同じ版のアーカイブが既にあるときは止まる。-Replace を付けると、新しいものを別名で作り終えてから置き換える。
 param(
     [switch]$SkipBuild,
-    [string]$PdfiumDir = ''
+    [string]$PdfiumDir = '',
+    [switch]$Replace
 )
 
 $ErrorActionPreference = 'Stop'
@@ -20,6 +22,14 @@ foreach ($line in Get-Content -LiteralPath (Join-Path $root 'src-tauri\Cargo.tom
 }
 if (-not $version) { throw 'src-tauri\Cargo.toml からバージョンを読み取れませんでした。' }
 Write-Host "バージョン: $version"
+
+$base = "LLMFileRename-v$version-windows-x64"
+$zipPath = Join-Path $root "dist\$base.zip"
+$sevenPath = Join-Path $root "dist\$base.7z"
+$existing = @($zipPath, $sevenPath) | Where-Object { Test-Path -LiteralPath $_ }
+if ($existing -and -not $Replace) {
+    throw "同じ版のアーカイブが既にあります（$($existing -join ', ')）。作り直すときは -Replace を付けてください。"
+}
 
 # 2. ビルド
 if (-not $SkipBuild) {
@@ -80,22 +90,33 @@ if (Test-Path -LiteralPath $samples) {
 }
 
 # 4. アーカイブ作成（解凍すると LLMFileRename\ フォルダが 1 つできる）
-$base = "LLMFileRename-v$version-windows-x64"
-$zipPath = Join-Path $dist "$base.zip"
-$sevenPath = Join-Path $dist "$base.7z"
-foreach ($p in @($zipPath, $sevenPath)) {
+# まず別名（.new）で両方を作り、両方できてから置き換える（途中で失敗しても既存のアーカイブは残る）。
+$zipNew = "$zipPath.new.zip"
+$sevenNew = "$sevenPath.new.7z"
+foreach ($p in @($zipNew, $sevenNew)) {
     if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Force }
 }
-
-Compress-Archive -LiteralPath $stage -DestinationPath $zipPath -CompressionLevel Optimal
-
-Push-Location $dist
 try {
-    & $sevenZip a -t7z -mx=9 $sevenPath 'LLMFileRename' | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw "7z の作成に失敗しました (終了コード $LASTEXITCODE)。" }
-} finally {
-    Pop-Location
+    Compress-Archive -LiteralPath $stage -DestinationPath $zipNew -CompressionLevel Optimal
+    Push-Location $dist
+    try {
+        & $sevenZip a -t7z -mx=9 $sevenNew 'LLMFileRename' | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "7z の作成に失敗しました (終了コード $LASTEXITCODE)。" }
+    } finally {
+        Pop-Location
+    }
+    & $sevenZip t $zipNew | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "作成した zip の検査に失敗しました (終了コード $LASTEXITCODE)。" }
+    & $sevenZip t $sevenNew | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "作成した 7z の検査に失敗しました (終了コード $LASTEXITCODE)。" }
+} catch {
+    foreach ($p in @($zipNew, $sevenNew)) {
+        if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Force }
+    }
+    throw
 }
+Move-Item -LiteralPath $zipNew -Destination $zipPath -Force
+Move-Item -LiteralPath $sevenNew -Destination $sevenPath -Force
 
 # 5. 結果表示
 Write-Host ''

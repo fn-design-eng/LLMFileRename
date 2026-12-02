@@ -3,7 +3,7 @@ import { EMPTY_RUN_USAGE, addUsage, formatTokens, formatUsd, formatYen, runTotal
 import type { TokenUsage } from "./types";
 
 function usage(over: Partial<TokenUsage> = {}): TokenUsage {
-  return { model: "m", calls: 1, inputTokens: 1000, outputTokens: 100, cacheWriteTokens: 0, cacheReadTokens: 0, usd: 0.01, ...over };
+  return { model: "m", calls: 1, inputTokens: 1000, outputTokens: 100, cacheWriteTokens: 0, cacheReadTokens: 0, usd: 0.01, apiEquivalent: false, ...over };
 }
 
 describe("formatTokens", () => {
@@ -42,11 +42,36 @@ describe("usageLine", () => {
   });
 });
 
+describe("キャッシュと API 換算", () => {
+  it("usageLine はキャッシュを付け、API 換算の金額に印を付ける", () => {
+    const u = usage({ inputTokens: 100, outputTokens: 10, cacheReadTokens: 2000, cacheWriteTokens: 300, usd: 0.0077, apiEquivalent: true });
+    expect(usageLine(u, 160)).toBe("入力 100 / 出力 10 / キャッシュ読込 2,000 / キャッシュ作成 300（API 換算 約 ¥1.23・$0.0077）");
+  });
+  it("キャッシュが 0 なら出さない", () => {
+    expect(usageLine(usage({ inputTokens: 5, outputTokens: 1, usd: 0.0077 }), 160)).not.toContain("キャッシュ");
+  });
+  it("runTotalText は API 換算なら見出しを変える", () => {
+    let t = addUsage(EMPTY_RUN_USAGE, usage({ cacheReadTokens: 50, apiEquivalent: true, usd: 0.5 }));
+    t = addUsage(t, usage({ cacheReadTokens: 50, apiEquivalent: true, usd: 0.25 }));
+    expect(t.cacheReadTokens).toBe(100);
+    expect(runTotalText(t, 160)).toBe("API 換算: 入力 2,000 / 出力 200 / キャッシュ読込 100 トークン 約 ¥120・$0.7500");
+  });
+});
+
 describe("addUsage / runTotalText", () => {
   it("合計に足す", () => {
     let t = addUsage(EMPTY_RUN_USAGE, usage({ calls: 2, inputTokens: 100, outputTokens: 10, usd: 0.5 }));
     t = addUsage(t, usage({ calls: 1, inputTokens: 50, outputTokens: 5, usd: 0.25 }));
-    expect(t).toEqual({ calls: 3, inputTokens: 150, outputTokens: 15, usd: 0.75, unpriced: false });
+    expect(t).toEqual({
+      calls: 3,
+      inputTokens: 150,
+      outputTokens: 15,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      apiEquivalent: false,
+      usd: 0.75,
+      unpriced: false,
+    });
     expect(runTotalText(t, 160)).toBe("Bedrock: 入力 150 / 出力 15 トークン 約 ¥120・$0.7500");
   });
   it("単価不明は金額に足さず、印を付ける", () => {

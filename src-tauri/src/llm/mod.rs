@@ -96,6 +96,11 @@ pub fn default_prices(model_ids: &[String]) -> Vec<Option<ModelPrice>> {
     model_ids.iter().map(|id| pricing::default_price(id)).collect()
 }
 
+/// 単価表に Claude サブスクの行として並べるモデル（初期値のあるもの）。
+pub fn claude_price_models() -> Vec<String> {
+    pricing::claude_models()
+}
+
 /// 起動前の関門: サブスク（または設定済みの Bedrock）でなければ起動しない。
 async fn ensure_login(settings: &ConnectionSettings, launch: &Launch) -> Result<(), String> {
     if !launch.check_login {
@@ -114,7 +119,7 @@ pub struct Agent {
     settings: ConnectionSettings,
     launch: Launch,
     connection: Option<Connection>,
-    /// 直前の `propose` のトークン使用量（Bedrock だけ）。
+    /// 直前の `propose` のトークン使用量（Bedrock は実際の概算、サブスクは API 換算）。
     last_usage: Option<TokenUsage>,
 }
 
@@ -153,7 +158,9 @@ impl Agent {
             outcome
         } else {
             let endpoint = ProposalEndpoint::start(input.visual.clone()).await?;
-            guard(cancel, limit, self.run(&endpoint, &input)).await
+            let outcome = guard(cancel, limit, self.run(&endpoint, &input)).await;
+            self.collect_usage(&input.label, &outcome);
+            outcome
         };
         match outcome {
             Outcome::Done(Ok(proposal)) => Ok(proposal),
@@ -177,7 +184,40 @@ impl Agent {
         }
     }
 
-    /// 直前の `propose` のトークン使用量を受け取る（Bedrock 以外は None）。
+    /// サブスク接続: アダプターが報告した使用量に API 換算の金額を付け、ログに 1 行残す。
+    /// 応答を受け取れなかったとき（中止・制限時間切れ・接続切れ）は、アダプターから数が届かないので残せない。
+    fn collect_usage(&mut self, label: &str, outcome: &Outcome) {
+        let Some(connection) = self.connection.as_mut() else { return };
+        let rows = std::mem::take(&mut connection.observed.usage);
+        let observed = std::mem::take(&mut connection.observed.models);
+        let fallback = observed.first().cloned().or_else(|| self.settings.model.clone()).unwrap_or_default();
+        let mut models: Vec<String> = Vec::new();
+        let mut total: Option<TokenUsage> = None;
+        for mut row in rows {
+            if row.model.is_empty() {
+                row.model = fallback.clone();
+            }
+            row.usd = pricing::rate_for(&self.settings.pricing, self.settings.provider, &row.model)
+                .map(|rate| pricing::cost_usd(&row, &rate));
+            if !models.contains(&row.model) {
+                models.push(row.model.clone());
+            }
+            // 金額は全部のモデルの単価が分かるときだけ足す（merge が None にする）。
+            total = TokenUsage::merge(total, Some(row));
+        }
+        let Some(mut total) = total else { return };
+        total.model = models.join("+");
+        total.calls = 1;
+        let result = match outcome {
+            Outcome::Done(Ok(_)) => "成功",
+            Outcome::Done(Err(_)) => "失敗",
+            Outcome::Cancelled | Outcome::TimedOut => "中断",
+        };
+        crate::log_line(&pricing::summary("サブスク使用量", label, result, &total));
+        self.last_usage = Some(total);
+    }
+
+    /// 直前の `propose` のトークン使用量を受け取る（報告が無ければ None）。
     pub fn take_usage(&mut self) -> Option<TokenUsage> {
         self.last_usage.take()
     }
@@ -197,7 +237,8 @@ impl Agent {
         let created = connection.new_session(&settings, Some(endpoint)).await?;
         let applied = connection.apply_selection(&settings, &created).await?;
         let stop = connection.prompt(&input.prompt, &input.images).await;
-        let session_models = std::mem::take(&mut connection.observed.models);
+        // 実際のモデル名は、使用量の集計（collect_usage）でも使うので取り出さずに写す（そちらで空にする）。
+        let session_models = connection.observed.models.clone();
         let rejected = std::mem::take(&mut connection.observed.rejected);
         let said = connection.observed.last_text.trim().to_owned();
         if let Some(proposed) = endpoint.result() {

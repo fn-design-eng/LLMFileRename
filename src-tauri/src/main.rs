@@ -121,10 +121,16 @@ async fn load_models(settings: ConnectionSettings, state: State<'_, AppState>) -
     state.store.save_catalog(&settings, &catalog)
 }
 
-/// Bedrock のモデル ID ごとの単価の初期値（100 万トークンあたりのドル）。
+/// モデル ID ごとの単価の初期値（100 万トークンあたりのドル）。
 #[tauri::command]
 fn default_prices(model_ids: Vec<String>) -> Vec<Option<model::ModelPrice>> {
     llm::default_prices(&model_ids)
+}
+
+/// 単価表に Claude サブスクの行として並べるモデル。
+#[tauri::command]
+fn claude_price_models() -> Vec<String> {
+    llm::claude_price_models()
 }
 
 /// 前回取得したモデル一覧（無ければ null）。
@@ -674,6 +680,7 @@ fn main() {
             load_models,
             cached_models,
             default_prices,
+            claude_price_models,
             add_paths,
             start_proposals,
             cancel_proposals,
