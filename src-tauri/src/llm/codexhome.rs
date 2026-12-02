@@ -16,21 +16,34 @@ use serde_json::{json, Value};
 const AUTH: &str = "auth.json";
 const RECORD: &str = "llmfr-sync.json";
 
-/// 専用フォルダーで残すもの（ログイン情報・設定・同期の記録・モデル一覧など、動かすのに要るもの）。
-/// ほかは Codex の会話の記録（命名に使った本文・画像の写しを含む）なので、使い終わったら消す。
-const KEEP: &[&str] = &[
-    AUTH,
-    "config.toml",
-    RECORD,
-    "installation_id",
-    "models_cache.json",
-    "version.json",
-    ".sandbox",
-    ".sandbox_migration",
-    ".sandbox-bin",
-    ".sandbox-secrets",
-    "skills",
-];
+/// Codex の会話の記録（命名に使った本文・画像の写しを含む）。使い終わったら消す。
+/// 消すのはこれらの既知の名前だけにする（知らないファイル・フォルダーには触らない）。
+const RECORD_DIRS: &[&str] =
+    &["sessions", "archived_sessions", "log", "logs", "tmp", ".tmp", "shell_snapshots", "thread-writer-locks", "memories"];
+const RECORD_FILES: &[&str] = &["session_index.jsonl", "session_index.jsonl.lock", "history.jsonl"];
+
+fn is_record(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    RECORD_DIRS.contains(&lower.as_str()) || RECORD_FILES.contains(&lower.as_str()) || lower.contains(".sqlite")
+}
+
+/// ほかのアプリのプロセスが専用フォルダーを使っている印（開いている間は消せない）。
+const IN_USE_PREFIX: &str = "llmfr-in-use-";
+static IN_USE: Mutex<Option<(PathBuf, std::fs::File)>> = Mutex::new(None);
+
+/// リンク（シンボリックリンク・ジャンクションなど、再解析ポイント）か。調べられなければリンクとみなす。
+fn is_link(path: &Path) -> bool {
+    match std::fs::symlink_metadata(path) {
+        #[cfg(windows)]
+        Ok(meta) => {
+            use std::os::windows::fs::MetadataExt;
+            meta.file_attributes() & 0x400 != 0 || meta.file_type().is_symlink()
+        }
+        #[cfg(not(windows))]
+        Ok(meta) => meta.file_type().is_symlink(),
+        Err(_) => true,
+    }
+}
 
 /// 専用フォルダーを使っている接続の数。同期はこの Mutex で直列化する。
 static USERS: Mutex<u32> = Mutex::new(0);
@@ -81,56 +94,105 @@ pub(crate) fn acquire() -> Result<PathBuf, String> {
         // 前回、途中で終わって残った会話の記録があれば消してから使う。
         clear_records(&normal, &dedicated);
         sync_in(&normal, &dedicated)?;
+        mark_in_use(&dedicated);
     }
     *users += 1;
     Ok(dedicated)
 }
 
-/// フォルダーを中身ごと消す。`remove_dir_all` が環境によって失敗する
-/// （OS エラー 4395 など）ことがあるので、そのときは 1 つずつ消す。
-/// リンク（ジャンクションなど）の先はたどらない。
+/// このプロセスが使っている印を置く（削除を共有しないで開いておく）。
+fn mark_in_use(dedicated: &Path) {
+    let path = dedicated.join(format!("{IN_USE_PREFIX}{}.lock", uuid::Uuid::new_v4().simple()));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.share_mode(0x1 | 0x2); // 読み取り・書き込みだけ共有（削除させない）
+    }
+    if let Ok(file) = options.open(&path) {
+        *IN_USE.lock().unwrap_or_else(|e| e.into_inner()) = Some((path, file));
+    }
+}
+
+fn unmark_in_use() {
+    if let Some((path, file)) = IN_USE.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        drop(file);
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// ほかのプロセスが使っていなければ true（終わったプロセスの印は消す）。
+fn no_other_users(dedicated: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(dedicated) else { return false };
+    let mut free = true;
+    for entry in entries.flatten() {
+        if entry.file_name().to_string_lossy().starts_with(IN_USE_PREFIX) {
+            // 開いているプロセスがあれば消せない（= 使用中）。
+            free &= std::fs::remove_file(entry.path()).is_ok();
+        }
+    }
+    free
+}
+
+/// フォルダーを中身ごと消す。`remove_dir_all` が環境によって失敗する（OS エラー 4395 など）ので、
+/// 1 つずつ消す。リンク（ジャンクションなど）はリンクそのものだけを消し、先はたどらない。
 fn remove_tree(path: &Path) -> std::io::Result<()> {
-    if std::fs::remove_dir_all(path).is_ok() || !path.exists() {
-        return Ok(());
+    if is_link(path) {
+        return std::fs::remove_dir(path).or_else(|_| std::fs::remove_file(path));
     }
     for entry in std::fs::read_dir(path)?.flatten() {
         let child = entry.path();
-        let _ = match entry.file_type() {
-            Ok(t) if t.is_dir() && !t.is_symlink() => remove_tree(&child),
-            Ok(t) if t.is_symlink() && child.is_dir() => std::fs::remove_dir(&child),
-            _ => std::fs::remove_file(&child),
+        let _ = if is_link(&child) {
+            std::fs::remove_dir(&child).or_else(|_| std::fs::remove_file(&child))
+        } else if entry.file_type().is_ok_and(|t| t.is_dir()) {
+            remove_tree(&child)
+        } else {
+            std::fs::remove_file(&child)
         };
     }
     std::fs::remove_dir(path)
 }
 
-/// 専用フォルダーから、会話の記録（`KEEP` 以外のすべて）を消す。
-/// 専用フォルダーが通常の Codex と同じ場所なら何もしない（普段の記録を消さない）。
-/// Codex のプロセスが終わりきるまでファイルを消せないことがあるので、少しだけやり直す。
+/// 専用フォルダーから、会話の記録（`RECORD_DIRS`・`RECORD_FILES`・データベース）を消す。
+/// 次の場合は何もしない: 専用フォルダーが通常の Codex と同じ場所・リンクになっている・
+/// アプリが同期した印（`llmfr-sync.json`）が無い・ほかのアプリのプロセスが使っている。
+/// Codex のプロセスが終わりきるまで消せないことがあるので少しだけやり直し、残ればログに書く。
 pub(crate) fn clear_records(normal: &Path, dedicated: &Path) {
-    if same_dir(normal, dedicated) {
+    if same_dir(normal, dedicated) || is_link(dedicated) || !dedicated.join(RECORD).is_file() {
         return;
     }
+    if !no_other_users(dedicated) {
+        return;
+    }
+    let mut left = Vec::new();
     for attempt in 0..4 {
         let Ok(entries) = std::fs::read_dir(dedicated) else { return };
-        let mut left = false;
+        left.clear();
         for entry in entries.flatten() {
-            let name = entry.file_name();
-            if KEEP.iter().any(|keep| name.eq_ignore_ascii_case(keep)) {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !is_record(&name) {
                 continue;
             }
             let path = entry.path();
-            let removed = if entry.file_type().is_ok_and(|t| t.is_dir()) {
+            let removed = if is_link(&path) {
+                std::fs::remove_dir(&path).or_else(|_| std::fs::remove_file(&path))
+            } else if entry.file_type().is_ok_and(|t| t.is_dir()) {
                 remove_tree(&path)
             } else {
                 std::fs::remove_file(&path)
             };
-            left |= removed.is_err() && path.exists();
+            if removed.is_err() && path.exists() {
+                left.push(name);
+            }
         }
-        if !left || attempt == 3 {
-            return;
+        if left.is_empty() || attempt == 3 {
+            break;
         }
         std::thread::sleep(std::time::Duration::from_millis(150));
+    }
+    if !left.is_empty() {
+        crate::log_line(&format!("Codex の会話の記録を消せませんでした（次に使うときに再び消します）: {}", left.join(", ")));
     }
 }
 
@@ -170,6 +232,7 @@ pub(crate) fn release() {
     }
     *users -= 1;
     if *users == 0 {
+        unmark_in_use();
         if let (Ok(dedicated), Ok(normal)) = (dedicated_dir(), normal_dir()) {
             let _ = sync_out(&normal, &dedicated);
             // 会話の記録（命名に使った本文・画像の写し）を残さない。
@@ -323,26 +386,64 @@ mod tests {
     }
 
     #[test]
-    fn clears_conversation_records_but_keeps_login_and_settings() {
+    fn clears_only_known_conversation_records() {
         let (_dir, normal, dedicated) = setup(&auth("chatgpt", "r1", "t1"));
         sync_in(&normal, &dedicated).unwrap();
         std::fs::create_dir_all(dedicated.join("sessions").join("2026")).unwrap();
         std::fs::write(dedicated.join("sessions").join("2026").join("rollout.jsonl"), "本文").unwrap();
         std::fs::write(dedicated.join("state_5.sqlite"), "x").unwrap();
+        std::fs::write(dedicated.join("state_5.sqlite-wal"), "x").unwrap();
         std::fs::write(dedicated.join("session_index.jsonl"), "x").unwrap();
         std::fs::write(dedicated.join("models_cache.json"), "{}").unwrap();
+        std::fs::write(dedicated.join("unknown.txt"), "知らないファイル").unwrap();
         clear_records(&normal, &dedicated);
         let mut left: Vec<String> = std::fs::read_dir(&dedicated)
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
         left.sort();
-        assert_eq!(left, [AUTH, "config.toml", RECORD, "models_cache.json"]);
+        assert_eq!(left, [AUTH, "config.toml", RECORD, "models_cache.json", "unknown.txt"]);
 
-        // 通常の Codex のフォルダーと同じ場所なら何も消さない
+        // 通常の Codex のフォルダー・同期の印が無いフォルダーは何も消さない
         std::fs::write(normal.join("history.jsonl"), "普段の記録").unwrap();
         clear_records(&normal, &normal);
         assert!(normal.join("history.jsonl").is_file());
+        let other = _dir.path().join("other");
+        std::fs::create_dir_all(other.join("sessions")).unwrap();
+        clear_records(&normal, &other);
+        assert!(other.join("sessions").is_dir());
+
+        // ほかのプロセスが使っている間は消さない（印のファイルを開いたままにして再現）
+        std::fs::create_dir_all(dedicated.join("sessions")).unwrap();
+        mark_in_use(&dedicated);
+        let held = IN_USE.lock().unwrap().take();
+        clear_records(&normal, &dedicated);
+        assert!(dedicated.join("sessions").is_dir());
+        drop(held);
+        clear_records(&normal, &dedicated);
+        assert!(!dedicated.join("sessions").exists());
+    }
+
+    #[test]
+    fn remove_tree_does_not_follow_junctions() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(target.join("keep.txt"), "残す").unwrap();
+        let tree = dir.path().join("sessions");
+        std::fs::create_dir_all(&tree).unwrap();
+        let made = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(tree.join("link"))
+            .arg(&target)
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if !made {
+            return;
+        }
+        remove_tree(&tree).unwrap();
+        assert!(!tree.exists());
+        assert!(target.join("keep.txt").is_file(), "リンク先は消さない");
     }
 
     #[test]

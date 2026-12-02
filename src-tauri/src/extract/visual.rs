@@ -10,8 +10,8 @@
 use std::{
     path::PathBuf,
     sync::{
-        atomic::{AtomicU32, Ordering},
-        OnceLock,
+        atomic::{AtomicU32, AtomicU64, Ordering},
+        Arc, Mutex,
     },
 };
 
@@ -30,9 +30,13 @@ pub struct View {
     pub description: String,
 }
 
+/// 展開した画像を使い回す分の、アプリ全体での上限（バイト）。超える分は使い回さず、毎回展開する。
+const CACHE_LIMIT: u64 = 1 << 30;
+static CACHED: AtomicU64 = AtomicU64::new(0);
+
 enum Kind {
-    /// 最初に切り出すときに展開し、同じファイルの間は使い回す。
-    Image(OnceLock<Result<DynamicImage, String>>),
+    /// 最初に切り出すときに展開し、同じファイルの間は使い回す（全体の上限の範囲で）。
+    Image(Mutex<Option<Arc<DynamicImage>>>),
     Pdf { dll: PathBuf },
 }
 
@@ -42,6 +46,14 @@ pub struct VisualSource {
     file_key: Option<String>,
     kind: Kind,
     calls: AtomicU32,
+    /// 使い回すために持っている画像の大きさ（`CACHED` に数えた分）。
+    cached_bytes: AtomicU64,
+}
+
+impl Drop for VisualSource {
+    fn drop(&mut self) {
+        CACHED.fetch_sub(*self.cached_bytes.get_mut(), Ordering::SeqCst);
+    }
 }
 
 impl std::fmt::Debug for VisualSource {
@@ -51,13 +63,23 @@ impl std::fmt::Debug for VisualSource {
 }
 
 /// 画像を見るツールを使えるファイルなら、その元を返す（画像ファイルと、pdfium.dll がある場合の PDF）。
+/// 設定で LLM に画像を渡さない（画像の最大枚数が 0）場合と、ファイルの実体を確かめられない場合は使わない。
 pub fn visual_source(file: &FileEntry, options: &ExtractOptions) -> Option<VisualSource> {
+    if options.max_images == 0 || (cfg!(windows) && file.file_key.is_none()) {
+        return None;
+    }
     let kind = match file.kind {
-        FileKind::Image => Kind::Image(OnceLock::new()),
+        FileKind::Image => Kind::Image(Mutex::new(None)),
         FileKind::Pdf => Kind::Pdf { dll: super::pdf::locate_dll(options).ok()? },
         _ => return None,
     };
-    Some(VisualSource { path: PathBuf::from(&file.path), file_key: file.file_key.clone(), kind, calls: AtomicU32::new(0) })
+    Some(VisualSource {
+        path: PathBuf::from(&file.path),
+        file_key: file.file_key.clone(),
+        kind,
+        calls: AtomicU32::new(0),
+        cached_bytes: AtomicU64::new(0),
+    })
 }
 
 impl VisualSource {
@@ -89,6 +111,8 @@ impl VisualSource {
         };
         self.check_same_file()?;
         let (png, description) = super::pdf::page_view(dll, &self.path, page)?;
+        // 描いている間に置き換わっていたら、その画像は返さない
+        self.check_same_file()?;
         Ok(View { png, description })
     }
 
@@ -105,15 +129,30 @@ impl VisualSource {
                 let page = page.ok_or("`page` (1-based page number) is required for a PDF.")?;
                 super::pdf::region_view(dll, &self.path, page, rect)?
             }
-            Kind::Image(image) => {
-                let image = image
-                    .get_or_init(|| super::image::open(&self.path).map(|(image, _)| image))
-                    .as_ref()
-                    .map_err(Clone::clone)?;
-                super::image::crop_view(image, rect)?
+            Kind::Image(cache) => {
+                let image = self.image(cache)?;
+                super::image::crop_view(&image, rect)?
             }
         };
+        self.check_same_file()?;
         Ok(View { png, description })
+    }
+
+    /// 展開した画像。全体の上限に収まる間は使い回す。
+    fn image(&self, cache: &Mutex<Option<Arc<DynamicImage>>>) -> Result<Arc<DynamicImage>, String> {
+        let mut cached = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(image) = cached.as_ref() {
+            return Ok(image.clone());
+        }
+        let image = Arc::new(super::image::open(&self.path)?.0);
+        // 展開した後に置き換わっていたら、その画像は使い回さない
+        self.check_same_file()?;
+        let bytes = image.as_bytes().len() as u64;
+        if CACHED.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| (n + bytes <= CACHE_LIMIT).then_some(n + bytes)).is_ok() {
+            self.cached_bytes.fetch_add(bytes, Ordering::SeqCst);
+            *cached = Some(image.clone());
+        }
+        Ok(image)
     }
 }
 
@@ -143,6 +182,9 @@ mod tests {
         GrayImage::from_pixel(400, 300, Luma([255])).save(&path).unwrap();
         let options = ExtractOptions { max_chars: 100, max_images: 1, pdfium_dll: None };
         assert!(visual_source(&entry(&path, FileKind::Text), &options).is_none());
+        // 設定で画像を渡さない場合は使わない
+        let no_images = ExtractOptions { max_chars: 100, max_images: 0, pdfium_dll: None };
+        assert!(visual_source(&entry(&path, FileKind::Image), &no_images).is_none());
         let source = visual_source(&entry(&path, FileKind::Image), &options).unwrap();
         assert!(!source.is_pdf());
         assert!(source.page(1).is_err());

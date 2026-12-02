@@ -145,6 +145,8 @@ export interface RenamedPair {
   from: string;
   to: string;
   fileKey?: string | null;
+  /** 元に戻すが途中で失敗して to を一時名に書き換えたとき、一覧に出ているリネーム後のパス。 */
+  listed?: string | null;
 }
 
 export interface RenameBatch {

@@ -153,7 +153,8 @@ impl NameRegistry {
     }
 
     /// `stem` に連番を付けて、空いている名前を使用済みにして返す（拡張子なしの名前）。
-    pub fn claim_numbered(&mut self, file: &FileEntry, stem: &str, preset: &RulePreset) -> String {
+    /// 最大文字数の中で連番を付けられない（番号だけでも収まらない）場合は None。
+    pub fn claim_numbered(&mut self, file: &FileEntry, stem: &str, preset: &RulePreset) -> Option<String> {
         let separator = if preset.separator.is_empty() || preset.separator.contains(crate::rules::FORBIDDEN) {
             "_"
         } else {
@@ -164,10 +165,10 @@ impl NameRegistry {
         loop {
             let number = n.to_string();
             let suffix = format!("{separator}{number}");
-            // 最大文字数に収まるよう、元の名前を削って連番を付ける。番号だけでも収まらない場合
-            // （最大文字数が極端に小さく、短い番号が使い切られたとき）だけ、上限を超える。
+            // 最大文字数に収まるよう、元の名前を削って連番を付ける。番号だけでも収まらなければ諦める
+            // （最大文字数が極端に小さく、短い番号が使い切られたとき）。
             let candidate = if number.chars().count() > max {
-                format!("{stem}{suffix}")
+                return None;
             } else {
                 let keep = max.saturating_sub(suffix.chars().count());
                 let base: String = stem.chars().take(keep).collect();
@@ -179,7 +180,7 @@ impl NameRegistry {
                 }
             };
             if self.claim(file, &crate::rules::with_extension(&candidate, &file.extension)) {
-                return candidate;
+                return Some(candidate);
             }
             n += 1;
         }
@@ -223,8 +224,8 @@ mod tests {
         assert!(reg.claim(&a, "請求書.pdf"));
         assert!(!reg.claim(&b, "請求書.pdf"));
         assert!(reg.claim(&c, "請求書.pdf"));
-        assert_eq!(reg.claim_numbered(&b, "請求書", &RulePreset::default()), "請求書_2");
-        assert_eq!(reg.claim_numbered(&b, "請求書", &RulePreset::default()), "請求書_3");
+        assert_eq!(reg.claim_numbered(&b, "請求書", &RulePreset::default()).as_deref(), Some("請求書_2"));
+        assert_eq!(reg.claim_numbered(&b, "請求書", &RulePreset::default()).as_deref(), Some("請求書_3"));
 
         let names = reg.folder_names(&a);
         assert!(names.taken.contains(&"見積書.pdf".to_owned()));
@@ -264,10 +265,16 @@ mod tests {
         let mut reg = NameRegistry::new(std::slice::from_ref(&a), &[reserved]);
         assert!(!reg.is_free(&a, "abcde.pdf"));
         let preset = RulePreset { max_length: 5, ..RulePreset::default() };
-        assert_eq!(reg.claim_numbered(&a, "abcde", &preset), "abc_2");
+        assert_eq!(reg.claim_numbered(&a, "abcde", &preset).as_deref(), Some("abc_2"));
         // 連番の区切りと番号だけで最大文字数になる場合も、上限を超えない
         let tiny = RulePreset { max_length: 2, ..RulePreset::default() };
-        assert_eq!(reg.claim_numbered(&a, "abcde", &tiny), "2");
-        assert_eq!(reg.claim_numbered(&a, "abcde", &tiny), "3");
+        assert_eq!(reg.claim_numbered(&a, "abcde", &tiny).as_deref(), Some("2"));
+        assert_eq!(reg.claim_numbered(&a, "abcde", &tiny).as_deref(), Some("3"));
+        // 番号だけでも収まらなくなったら、上限を超えずに諦める
+        let one = RulePreset { max_length: 1, ..RulePreset::default() };
+        for _ in 4..=9 {
+            assert!(reg.claim_numbered(&a, "abcde", &one).is_some());
+        }
+        assert_eq!(reg.claim_numbered(&a, "abcde", &one), None);
     }
 }

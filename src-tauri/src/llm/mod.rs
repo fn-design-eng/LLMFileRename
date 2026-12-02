@@ -197,6 +197,9 @@ fn finish(proposed: mcp::Proposed, applied: &Applied, observed_models: &[String]
     }
 }
 
+/// エラーの文に付ける、LLM の返答の前置き（ここから後はログに残さない）。
+pub(crate) const REPLY_MARK: &str = " LLM の返答: ";
+
 fn not_registered(rejected: &[String], said: &str) -> String {
     let mut message = String::from("命名案が登録されませんでした。");
     if !rejected.is_empty() {
@@ -204,7 +207,8 @@ fn not_registered(rejected: &[String], said: &str) -> String {
     }
     let said: String = said.chars().take(120).collect();
     if !said.is_empty() {
-        message.push_str(&format!(" LLM の返答: {said}"));
+        message.push_str(REPLY_MARK);
+        message.push_str(&said);
     }
     message
 }

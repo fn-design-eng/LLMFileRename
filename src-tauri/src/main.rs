@@ -201,9 +201,25 @@ async fn extract_file(file: &FileEntry, options: extract::ExtractOptions) -> Res
     }
     let path = PathBuf::from(&file.path);
     let kind = file.kind;
-    let content = tauri::async_runtime::spawn_blocking(move || extract::extract(&path, kind, &options))
-        .await
-        .map_err(|e| e.to_string())??;
+    // 一覧に追加したときと同じファイルかを、読む前と読んだ後に確かめる（途中で置き換わった中身で命名しない）。
+    let same_file = |path: &Path| -> Result<(), String> {
+        if !cfg!(windows) {
+            return Ok(());
+        }
+        match (&file.file_key, rename::file_key(path)) {
+            (Some(expected), Some(now)) if *expected == now => Ok(()),
+            (None, _) => Err("ファイルの実体を確かめられないため、読み取りません。一覧に追加し直してください。".into()),
+            _ => Err("一覧に追加した後で、ファイルが移動したか別のファイルに置き換わっています。一覧に追加し直してください。".into()),
+        }
+    };
+    same_file(&path)?;
+    let content = {
+        let path = path.clone();
+        tauri::async_runtime::spawn_blocking(move || extract::extract(&path, kind, &options))
+            .await
+            .map_err(|e| e.to_string())??
+    };
+    same_file(&path)?;
     if content.text.trim().is_empty() && content.images.is_empty() && content.metadata.is_empty() {
         let mut message = "中身から文字を読み取れませんでした。".to_owned();
         for note in &content.notes {
@@ -253,6 +269,8 @@ fn cancel_proposals(state: State<'_, AppState>) {
 
 fn emit(app: &AppHandle, progress: FileProgress) {
     if let FileProgress::Failed { file_id, message } = &progress {
+        // LLM の返答（ファイルの中身を含みうる）はログに残さない
+        let message = message.split(llm::REPLY_MARK).next().unwrap_or_default();
         log_line(&format!("失敗 {file_id}: {message}"));
     }
     let _ = app.emit(PROGRESS_EVENT, progress);
@@ -418,7 +436,13 @@ async fn worker(
             }
             if !resolved {
                 // なお重なるので連番を付ける（聞き直しに失敗した場合は最初の命名案を使う）。
-                let numbered = registry.lock().unwrap().claim_numbered(&file, &chosen.1, preset);
+                let Some(numbered) = registry.lock().unwrap().claim_numbered(&file, &chosen.1, preset) else {
+                    emit(&app, FileProgress::Failed {
+                        file_id: file.id.clone(),
+                        message: "同じフォルダに同じ名前があり、最大文字数の中で連番を付けられません。ルールの最大文字数を増やすか、名前を手で付けてください。".into(),
+                    });
+                    continue;
+                };
                 chosen.0.reason = format!("{}（同じフォルダに同じ名前があるため、連番を付けました）", chosen.0.reason);
                 chosen.1 = numbered;
             }
@@ -566,11 +590,10 @@ async fn undo_batch(id: String, state: State<'_, AppState>) -> Result<UndoResult
         .await
         .map_err(|e| e.to_string())?;
     // 戻せたものだけ履歴から外す（戻せなかったものは、原因を解消してから再び戻せる）。
-    let restored: Vec<String> = report.outcomes.iter().filter(|o| o.error.is_none()).map(|o| o.from.clone()).collect();
     let mut history_error = None;
-    if !restored.is_empty() || !report.moved.is_empty() {
+    if !report.restored.is_empty() || !report.moved.is_empty() {
         // ファイルはもう戻っているので、履歴を更新できなくても結果は返す（画面に反映し、警告を出す）。
-        if let Err(e) = rename::record_undo(&path, &id, &restored, &report.moved) {
+        if let Err(e) = rename::record_undo(&path, &id, &report.restored, &report.moved) {
             log_line(&format!("履歴の更新に失敗: {e}"));
             history_error = Some(format!(
                 "元に戻しましたが、履歴を更新できませんでした（履歴には戻す前の状態が残っています）。\n{e}"
@@ -580,18 +603,11 @@ async fn undo_batch(id: String, state: State<'_, AppState>) -> Result<UndoResult
     Ok(UndoResult { outcomes: report.outcomes, history_error })
 }
 
-/// 開くと実行される種類のファイル（プログラム・スクリプト・ショートカットなど）。
-/// 確認用に開く機能なので、これらは既定のアプリで開かない（「フォルダを開く」は使える）。
-fn runs_when_opened(path: &Path) -> bool {
-    const EXTENSIONS: &[&str] = &[
-        "exe", "com", "bat", "cmd", "ps1", "psm1", "psd1", "vbs", "vbe", "js", "jse", "wsf", "wsh", "wsc", "msc",
-        "msi", "msp", "mst", "scr", "pif", "cpl", "hta", "lnk", "url", "reg", "inf", "jar", "appref-ms",
-        "application", "appx", "msix", "appxbundle", "msixbundle", "scf", "settingcontent-ms", "library-ms",
-        "search-ms", "chm", "gadget", "xbap", "website", "diagcab", "py", "pyw", "sys", "dll", "ocx", "drv",
-    ];
-    path.extension()
-        .map(|e| e.to_string_lossy().to_ascii_lowercase())
-        .is_some_and(|e| EXTENSIONS.contains(&e.as_str()))
+/// このアプリから既定のアプリで開いてよいファイルか（確認用に開く機能なので、中身を読める形式だけにする）。
+/// プログラム・スクリプト・ショートカットなど、開くと実行される種類のファイルは開かない（「フォルダを開く」は使える）。
+fn openable(path: &Path) -> bool {
+    let extension = path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+    extract::classify(&extension) != FileKind::Unsupported
 }
 
 /// 一覧のファイルを既定のアプリで開く（`reveal` なら、エクスプローラーでそのファイルを選んだ状態で開く）。
@@ -603,9 +619,9 @@ fn open_path(path: String, reveal: bool, app: tauri::AppHandle) -> Result<(), St
         return Err(format!("ファイルが見つかりません。
 {path}"));
     }
-    if !reveal && runs_when_opened(file) {
+    if !reveal && !openable(file) {
         return Err(format!(
-            "プログラム・スクリプト・ショートカットなど、開くと実行される種類のファイルは、安全のためこのアプリからは開きません。必要なら「フォルダを開く」で場所を開いてください。
+            "このアプリから開けるのは、中身を読み取れる形式（PDF・Word・Excel・PowerPoint・テキスト・DXF・DWG・画像）だけです。必要なら「フォルダを開く」で場所を開いてください。
 {path}"
         ));
     }
@@ -662,12 +678,14 @@ mod pipeline_tests {
     use super::*;
 
     #[test]
-    fn executables_are_not_opened() {
-        assert!(runs_when_opened(Path::new(r"D:\x\setup.EXE")));
-        assert!(runs_when_opened(Path::new(r"D:\x\a.lnk")));
-        assert!(runs_when_opened(Path::new(r"D:\x\run.ps1")));
-        assert!(!runs_when_opened(Path::new(r"D:\x\a.pdf")));
-        assert!(!runs_when_opened(Path::new(r"D:\x\noext")));
+    fn only_readable_formats_are_opened() {
+        assert!(!openable(Path::new(r"D:\x\setup.EXE")));
+        assert!(!openable(Path::new(r"D:\x\a.lnk")));
+        assert!(!openable(Path::new(r"D:\x\run.ps1")));
+        assert!(!openable(Path::new(r"D:\x\a.hta")));
+        assert!(!openable(Path::new(r"D:\x\noext")));
+        assert!(openable(Path::new(r"D:\x\a.PDF")));
+        assert!(openable(Path::new(r"D:\x\a.docx")));
     }
 
     /// 実ファイルで「取り出し → 指示文 → LLM」を通す確認用。
@@ -697,7 +715,8 @@ mod pipeline_tests {
         let index: usize = std::env::var("LLMFR_DEBUG_PRESET").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
         let preset = rules::builtin_presets().remove(index);
         let mut agent = llm::Agent::start(&settings).await.expect("start");
-        let visual = extract::visual_source(&file, &extract::ExtractOptions { max_chars: 0, max_images: 0, pdfium_dll: None }).map(Arc::new);
+        let visual_options = extract::ExtractOptions { max_chars: 0, max_images: settings.max_images, pdfium_dll: None };
+        let visual = extract::visual_source(&file, &visual_options).map(Arc::new);
         let prompt = rules::build_prompt_with_names(&preset, &file, &content, None, views_of(visual.as_deref()));
         let input = llm::ProposalInput { prompt, images: content.images.clone(), visual };
         let result = agent.propose(input, &CancellationToken::new()).await;

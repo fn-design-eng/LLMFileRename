@@ -11,6 +11,7 @@ import {
   isSelectable,
   type Row,
   type Selection,
+  withFresh,
 } from "./rows";
 import type { ConnectionSettings, FileEntry, FileProgress, RenameOutcome, RulePreset } from "./types";
 import type { MessageSpec } from "./components/Dialog";
@@ -39,12 +40,6 @@ async function freshEntries(paths: string[]): Promise<Map<string, FileEntry>> {
   } catch {
     return new Map();
   }
-}
-
-/** 取り直した情報で、行の id はそのままにファイルの情報を更新する。 */
-function withFresh(file: FileEntry, fresh: Map<string, FileEntry>): FileEntry {
-  const f = fresh.get(file.path.toLowerCase());
-  return f ? { ...f, id: file.id } : file;
 }
 
 /** 一覧の状態と操作（追加・命名案作成・編集・リネーム）をまとめたフック。 */

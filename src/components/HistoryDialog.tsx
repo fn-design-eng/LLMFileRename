@@ -45,20 +45,27 @@ export default function HistoryDialog(props: {
     try {
       const { outcomes, historyError } = await api.undoBatch(b.id);
       props.onUndone(outcomes);
-      if (historyError) {
-        props.onMessage({ kind: "warn", title: "履歴の更新", text: historyError });
-      }
       const ng = outcomes.filter((o) => o.error);
       const text = `${outcomes.length - ng.length} 件を元に戻しました。`;
+      // 失敗の一覧と履歴の更新の警告は、1 つの通知にまとめる（後の通知で前の通知が消えないように）。
+      const parts: string[] = [];
+      if (ng.length > 0) {
+        parts.push(
+          `${text}${ng.length} 件は失敗しました。\n\n${ng.slice(0, 8).map((o) => `${o.from}: ${o.error}`).join("\n")}${ng.length > 8 ? `\nほか ${ng.length - 8} 件` : ""}`,
+        );
+      }
+      if (historyError) parts.push(historyError);
       if (ng.length === 0) {
         setStatus(text);
         props.onStatus(text);
       } else {
         setStatus(`${text}${ng.length} 件は失敗しました（原因を解消してから、もう一度「元に戻す」を押せます）。`);
+      }
+      if (parts.length > 0) {
         props.onMessage({
-          kind: "error",
-          title: "元に戻せなかったファイル",
-          text: `${text}${ng.length} 件は失敗しました。\n\n${ng.slice(0, 8).map((o) => `${o.from}: ${o.error}`).join("\n")}${ng.length > 8 ? `\nほか ${ng.length - 8} 件` : ""}`,
+          kind: ng.length > 0 ? "error" : "warn",
+          title: ng.length > 0 ? "元に戻せなかったファイル" : "履歴の更新",
+          text: parts.join("\n\n"),
         });
       }
       await load();

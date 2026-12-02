@@ -24,9 +24,32 @@ pub(crate) const CLAUDE_REMOVED_ENV: &[&str] = &[
     "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR",
     "CLAUDE_CODE_EFFORT_LEVEL",
     "MAX_THINKING_TOKENS",
+    // アダプターが読む、接続先・本体・モデル・記録を切り替える設定
+    "ANTHROPIC_VERTEX_BASE_URL",
+    "ANTHROPIC_CUSTOM_MODEL_OPTION",
+    "CLAUDE_MODEL_CONFIG",
+    "CLAUDE_CODE_EXECUTABLE",
+    "CLAUDE_AGENT_LOGS",
+    "CLAUDE_CODE_REMOTE",
+    "IS_SANDBOX",
 ];
 
-pub(crate) const CODEX_REMOVED_ENV: &[&str] = &["OPENAI_API_KEY", "CODEX_API_KEY", "OPENAI_BASE_URL"];
+pub(crate) const CODEX_REMOVED_ENV: &[&str] = &[
+    "OPENAI_API_KEY",
+    "CODEX_API_KEY",
+    "OPENAI_BASE_URL",
+    "OPENAI_ORGANIZATION",
+    "OPENAI_PROJECT",
+    "AZURE_OPENAI_API_KEY",
+    // codex-acp が読む、接続先・設定・権限・記録を切り替える設定
+    "CODEX_CONFIG",
+    "MODEL_PROVIDER",
+    "INITIAL_AGENT_MODE",
+    "DISABLE_MCP_CONFIG_FILTERING",
+    "DEFAULT_AUTH_REQUEST",
+    "APP_SERVER_LOGS",
+    "CODEX_MANAGED_CONFIG_PATH",
+];
 
 /// Bedrock 接続で外す、AWS の別経路の認証情報。
 pub(crate) const AWS_REMOVED_ENV: &[&str] = &[

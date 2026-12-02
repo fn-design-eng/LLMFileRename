@@ -322,6 +322,9 @@ pub struct RenamedPair {
     /// リネームしたファイルの実体（取り消すときに同じファイルかを確かめる。古い履歴には無い）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file_key: Option<String>,
+    /// 元に戻すが途中で失敗して `to` を一時名に書き換えたとき、一覧に出ているリネーム後のパス。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listed: Option<String>,
 }
 
 #[cfg(test)]

@@ -149,19 +149,37 @@ fn remove_empty_claude_projects() {
     let prefix = claude_project_name(&std::env::temp_dir().join("llmfr-"));
     let Ok(entries) = std::fs::read_dir(&projects) else { return };
     for entry in entries.flatten() {
-        if entry.file_name().to_string_lossy().starts_with(&prefix) {
+        if entry.file_name().to_string_lossy().starts_with(&prefix) && !is_link(&entry.path()) {
             remove_empty_dirs(&entry.path());
         }
+    }
+}
+
+/// リンク（シンボリックリンク・ジャンクションなど、再解析ポイント）か。調べられなければリンクとみなす。
+fn is_link(path: &std::path::Path) -> bool {
+    match std::fs::symlink_metadata(path) {
+        #[cfg(windows)]
+        Ok(meta) => {
+            use std::os::windows::fs::MetadataExt;
+            meta.file_attributes() & 0x400 != 0 || meta.file_type().is_symlink()
+        }
+        #[cfg(not(windows))]
+        Ok(meta) => meta.file_type().is_symlink(),
+        Err(_) => true,
     }
 }
 
 /// 空のフォルダーだけを下から消す（中に `memory` などの空のフォルダーができるため）。
 /// ファイルが 1 つでもあれば、そのフォルダーは消さない。リンクの先はたどらない。
 fn remove_empty_dirs(dir: &std::path::Path) {
+    if is_link(dir) {
+        return;
+    }
     if let Ok(entries) = std::fs::read_dir(dir) {
         for entry in entries.flatten() {
-            if entry.file_type().is_ok_and(|t| t.is_dir() && !t.is_symlink()) {
-                remove_empty_dirs(&entry.path());
+            let path = entry.path();
+            if entry.file_type().is_ok_and(|t| t.is_dir()) && !is_link(&path) {
+                remove_empty_dirs(&path);
             }
         }
     }
@@ -182,7 +200,8 @@ fn make_root() -> Result<PathBuf, String> {
 }
 
 /// プロセスを落としてからフォルダーを消す（Windows では使用中だと消せないので少し待つ）。
-fn kill_and_cleanup(pid: Option<u32>, root: PathBuf, release_codex: bool) {
+/// `lease`（Codex 用フォルダーの使用）は、プロセスが止まってから手放す。
+fn kill_and_cleanup(pid: Option<u32>, root: PathBuf, lease: Option<codexhome::Lease>, claude: bool) {
     std::thread::spawn(move || {
         #[cfg(windows)]
         if let Some(pid) = pid {
@@ -196,11 +215,11 @@ fn kill_and_cleanup(pid: Option<u32>, root: PathBuf, release_codex: bool) {
         }
         #[cfg(not(windows))]
         let _ = pid;
-        if release_codex {
-            // プロセスが止まってから、更新されたログイン情報を通常の Codex へ戻す。
-            codexhome::release();
+        // プロセスが止まってから、更新されたログイン情報を通常の Codex へ戻し、会話の記録を消す。
+        drop(lease);
+        if claude {
+            remove_empty_claude_projects();
         }
-        remove_empty_claude_projects();
         for _ in 0..10 {
             if std::fs::remove_dir_all(&root).is_ok() || !root.exists() {
                 return;
@@ -255,7 +274,8 @@ pub(crate) struct Connection {
     trace: bool,
     cleaned: bool,
     /// 専用 CODEX_HOME の使用中カウントを持っているか（終了時に解放する）。
-    lease: bool,
+    /// Codex 用フォルダーの使用（Codex のときだけ）。手放すと使用数が減る。
+    lease: Option<codexhome::Lease>,
 }
 
 impl Connection {
@@ -270,13 +290,16 @@ impl Connection {
         command.arg(&entry);
         apply_env(&mut command, settings, adapter);
         // Codex は専用の CODEX_HOME で動かす（ユーザーの MCP・プラグイン・AGENTS.md を読み込ませない）。
-        let mut lease = false;
+        let mut lease: Option<codexhome::Lease> = None;
         if adapter == Adapter::Codex {
             let home = match &launch.codex_home {
                 Some(home) => codexhome::prepare_test_home(home),
-                None => codexhome::acquire(),
+                None => codexhome::Lease::acquire().map(|acquired| {
+                    let home = acquired.home().to_path_buf();
+                    lease = Some(acquired);
+                    home
+                }),
             };
-            lease = home.is_ok() && launch.codex_home.is_none();
             match home {
                 Ok(home) => {
                     command.env("CODEX_HOME", home);
@@ -287,7 +310,7 @@ impl Connection {
                     }
                 }
                 Err(error) => {
-                    kill_and_cleanup(None, root, false);
+                    kill_and_cleanup(None, root, None, false);
                     return Err(error);
                 }
             }
@@ -302,7 +325,7 @@ impl Connection {
         {
             Ok(child) => child,
             Err(error) => {
-                kill_and_cleanup(None, root, lease);
+                kill_and_cleanup(None, root, lease, adapter == Adapter::Claude);
                 return Err(format!("{} のアダプターを起動できません ({error})。Node.js が PATH にあるか確認してください。", adapter.label()));
             }
         };
@@ -476,16 +499,19 @@ impl Connection {
             .and_then(|call_id| self.observed.tool_titles.get(call_id).cloned());
         // ツール名（要求 → 同じ呼び出しの tool_call 通知）を優先し、分からないときだけ表示名で判定する。
         // 表示名は、実行系（コマンド・ファイル操作など）の呼び出しでは LLM が中身を決められるので使わない。
-        let identified = request.name.clone().or_else(|| observed.as_ref().and_then(|o| o.name.clone()));
-        let title_ok = request.title_usable() && observed.as_ref().is_none_or(ToolSeen::title_usable);
-        let shown_title = request.title.clone().or_else(|| observed.and_then(|o| o.title)).unwrap_or_default();
-        let (title, judged) = match identified {
-            Some(name) => (name.clone(), name),
-            None if title_ok => (shown_title.clone(), shown_title),
-            // 実行系の呼び出しの表示名では許可しない
-            None => (shown_title, String::new()),
+        // 許可するのは、アダプターが付けたツール名（rawInput の server/tool・Claude のツール名）が
+        // 自分のツールで、要求と通知で食い違わず、実行系・ファイル操作の印も無いときだけ。
+        // 表示名（title）は LLM が中身を決められることがあるので、判定には使わない（拒否の表示にだけ使う）。
+        let observed_name = observed.as_ref().and_then(|o| o.name.clone());
+        let consistent = match (&request.name, &observed_name) {
+            (Some(a), Some(b)) => a == b,
+            _ => true,
         };
-        let allowed = same_session && is_own_tool(&judged);
+        let identified = request.name.clone().or(observed_name);
+        let harmless = request.harmless() && observed.as_ref().is_none_or(ToolSeen::harmless);
+        let shown_title = request.title.clone().or_else(|| observed.and_then(|o| o.title)).unwrap_or_default();
+        let title = identified.clone().unwrap_or(shown_title);
+        let allowed = same_session && consistent && harmless && identified.as_deref().is_some_and(is_own_tool);
         if !allowed {
             let shown: String =
                 if title.is_empty() { "不明なツール".to_owned() } else { title.chars().take(80).collect() };
@@ -726,22 +752,21 @@ impl Connection {
         self.cancel_turn().await;
         self.input.take();
         self.cleaned = true;
+        let claude = self.adapter == Adapter::Claude;
         if timeout(Duration::from_millis(800), self.child.wait()).await.is_err() {
-            kill_and_cleanup(self.pid, self.root.clone(), self.lease);
+            kill_and_cleanup(self.pid, self.root.clone(), self.lease.take(), claude);
             let _ = self.child.kill().await;
         } else {
-            if self.lease {
-                codexhome::release();
-            }
-            kill_and_cleanup(None, self.root.clone(), false);
+            kill_and_cleanup(None, self.root.clone(), self.lease.take(), claude);
         }
     }
 }
 
 impl Drop for Connection {
     fn drop(&mut self) {
-        if !self.cleaned {
-            kill_and_cleanup(self.pid, self.root.clone(), self.lease);
+        // 終了の途中で中止された場合（Lease が残っている）も、プロセスを止めてから手放す。
+        if !self.cleaned || self.lease.is_some() {
+            kill_and_cleanup(self.pid, self.root.clone(), self.lease.take(), self.adapter == Adapter::Claude);
         }
     }
 }
@@ -781,15 +806,19 @@ struct ToolSeen {
     kind: Option<String>,
     /// 引数にコマンド・パス・URL があるか（実行系・ファイル操作のツールの印）。
     operates: bool,
+    /// ツール名を Claude のツール名（`_meta.claudeCode.toolName`）から取ったか。
+    from_claude: bool,
 }
 
 impl ToolSeen {
     fn from_call(call: &Value) -> Self {
         let raw = &call["rawInput"];
-        let name = match (raw["server"].as_str(), raw["tool"].as_str()) {
+        let from_raw = match (raw["server"].as_str(), raw["tool"].as_str()) {
             (Some(server), Some(tool)) => Some(format!("mcp.{server}.{tool}")),
-            _ => call["_meta"]["claudeCode"]["toolName"].as_str().map(str::to_owned),
+            _ => None,
         };
+        let from_claude = from_raw.is_none() && call["_meta"]["claudeCode"]["toolName"].is_string();
+        let name = from_raw.or_else(|| call["_meta"]["claudeCode"]["toolName"].as_str().map(str::to_owned));
         let operates = ["command", "cmd", "file_path", "path", "url", "old_string", "content"]
             .iter()
             .any(|key| !raw[*key].is_null());
@@ -798,12 +827,15 @@ impl ToolSeen {
             title: call["title"].as_str().map(str::to_owned),
             kind: call["kind"].as_str().map(str::to_owned),
             operates,
+            from_claude,
         }
     }
 
-    /// 表示名で判定してよいか（MCP のツールらしい呼び出しで、実行系・ファイル操作の印が無い）。
-    fn title_usable(&self) -> bool {
-        !self.operates && self.kind.as_deref().is_none_or(|kind| kind == "other")
+    /// 実行系・ファイル操作の印が無いか。Claude は MCP のツールを `other` で知らせるので、
+    /// Claude のツール名なのに種類が実行系などなら食い違いとみなす
+    /// （Codex は MCP のツールも `execute` で知らせるので、種類では判定しない）。
+    fn harmless(&self) -> bool {
+        !self.operates && (!self.from_claude || self.kind.as_deref().is_none_or(|kind| kind == "other"))
     }
 }
 
