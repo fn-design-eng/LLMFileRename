@@ -17,6 +17,7 @@ export default function UsageDialog(props: { usage: RunUsage; usdJpy: number; on
   return (
     <Dialog
       title="使用量の内訳"
+      helpTopic="usage"
       width={600}
       height={400}
       focus="footer"

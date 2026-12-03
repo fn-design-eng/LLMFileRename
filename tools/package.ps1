@@ -55,6 +55,8 @@ function Assert-Edition($ed, $exe) {
     $subscription = @('LLMFR_ADAPTER_KIND', 'claude-agent-acp', 'mcp__llmfr__') | Where-Object { $text.Contains($_) }
     $bedrock = @('export-credentials', 'bedrock-runtime') | Where-Object { $text.Contains($_) }
     $hasBusinessId = $text.Contains('local.llmfilerename.business')
+    # 第三者のライセンス一覧が埋め込まれているか（作れなかったときは案内の文だけになる）
+    if (-not $text.Contains('Mozilla Public License Version 2.0')) { throw "$($ed.Name) の exe に第三者のライセンス一覧が埋め込まれていません（ビルドの警告を確かめてください）。" }
     if ($ed.Key -eq 'Business') {
         if ($subscription) { throw "Business 版の exe にサブスク接続のコードが含まれています（$($subscription -join ', ')）。ビルドの指定を確かめてください。" }
         if (-not $bedrock -or -not $hasBusinessId) { throw 'Business 版の exe が Business 版としてビルドされていません。ビルドの指定を確かめてください。' }

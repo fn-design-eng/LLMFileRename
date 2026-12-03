@@ -53,7 +53,7 @@ export function RenameConfirmDialog(props: { rows: Row[]; onOk: () => void; onCa
   );
 }
 
-export function AboutDialog(props: { version: string; onClose: () => void }) {
+export function AboutDialog(props: { version: string; onClose: () => void; onLicenses: () => void }) {
   return (
     <Dialog
       title="バージョン情報"
@@ -62,9 +62,14 @@ export function AboutDialog(props: { version: string; onClose: () => void }) {
       onClose={props.onClose}
       onEnter={props.onClose}
       footer={
-        <button type="button" className="btn" onClick={props.onClose}>
-          OK
-        </button>
+        <>
+          <button type="button" className="btn" onClick={props.onClose}>
+            OK
+          </button>
+          <button type="button" className="btn" onClick={props.onLicenses}>
+            ライセンス…
+          </button>
+        </>
       }
     >
       <div className="msgbox-body">

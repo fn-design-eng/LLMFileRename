@@ -49,6 +49,16 @@ struct InitialState {
     business: bool,
 }
 
+/// バージョン情報の「ライセンス」で表示する文（どちらもビルド時に exe に埋め込む）。
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Licenses {
+    /// 本アプリのライセンス（LICENSE）
+    app: &'static str,
+    /// 第三者のソフトウェアのライセンス（この版に入るものだけ。build.rs が作る）
+    third_party: &'static str,
+}
+
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Finished {
@@ -86,6 +96,44 @@ fn get_state(app: AppHandle, state: State<'_, AppState>) -> InitialState {
         version: app.package_info().version.to_string(),
         business: llm::BUSINESS,
     }
+}
+
+#[tauri::command]
+fn licenses() -> Licenses {
+    Licenses {
+        app: include_str!("../../LICENSE"),
+        third_party: include_str!(concat!(env!("OUT_DIR"), "/THIRD_PARTY_LICENSES.txt")),
+    }
+}
+
+/// ヘルプのウィンドウのラベル。
+const HELP_WINDOW: &str = "help";
+
+/// ヘルプを開く（開いていれば前に出して、そのページへ移る）。`topic` はページ名（英小文字・数字・-）。
+#[tauri::command]
+async fn open_help(app: AppHandle, topic: Option<String>) -> Result<(), String> {
+    let topic = topic.filter(|t| !t.is_empty() && t.len() <= 40 && t.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'));
+    if let Some(window) = app.get_webview_window(HELP_WINDOW) {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+        return app.emit_to(HELP_WINDOW, "help://topic", topic).map_err(|e| e.to_string());
+    }
+    let mut url = String::from("index.html?window=help");
+    if let Some(topic) = &topic {
+        url.push_str("&topic=");
+        url.push_str(topic);
+    }
+    let title = if llm::BUSINESS { "LLMFileRename Business ヘルプ" } else { "LLMFileRename ヘルプ" };
+    tauri::WebviewWindowBuilder::new(&app, HELP_WINDOW, tauri::WebviewUrl::App(url.into()))
+        .title(title)
+        .inner_size(900.0, 640.0)
+        .min_inner_size(600.0, 400.0)
+        .decorations(false)
+        .shadow(true)
+        .build()
+        .map(|_| ())
+        .map_err(|e| format!("ヘルプを開けませんでした（{e}）"))
 }
 
 #[tauri::command]
@@ -690,8 +738,16 @@ fn main() {
             app.manage(AppState { store, running: Mutex::new(None), pdfium_dll });
             Ok(())
         })
+        // 本体のウィンドウを閉じたら、ヘルプのウィンドウが開いていてもアプリを終える。
+        .on_window_event(|window, event| {
+            if window.label() == "main" && matches!(event, tauri::WindowEvent::Destroyed) {
+                window.app_handle().exit(0);
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             get_state,
+            licenses,
+            open_help,
             save_settings,
             save_presets,
             import_presets,

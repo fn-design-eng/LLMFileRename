@@ -1,0 +1,14 @@
+{
+  "identifier": "help-window",
+  "description": "ヘルプのウィンドウで、ページ移動のイベントの受信と自前のタイトルバー（移動・最小化・最大化・閉じる）を使う",
+  "windows": ["help"],
+  "permissions": [
+    "core:default",
+    "core:window:allow-start-dragging",
+    "core:window:allow-minimize",
+    "core:window:allow-toggle-maximize",
+    "core:window:allow-internal-toggle-maximize",
+    "core:window:allow-is-maximized",
+    "core:window:allow-close"
+  ]
+}

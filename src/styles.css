@@ -1198,3 +1198,188 @@ label.check > input[type="checkbox"] {
 .usage-note {
   margin: 0;
 }
+
+/* ---- タブ（クラシック風） ---- */
+.tabs {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+.tab-row {
+  display: flex;
+  align-items: flex-end;
+  padding-left: 2px;
+}
+.tab {
+  position: relative;
+  height: 20px;
+  margin-bottom: -1px;
+  padding: 0 8px;
+  background: var(--face);
+  border: 1px solid;
+  border-color: var(--hilite) var(--dark) transparent var(--hilite);
+  box-shadow: inset -1px 0 var(--shadow);
+  cursor: default;
+}
+.tab.on {
+  z-index: 1;
+  height: 22px;
+  margin: 0 -2px -1px;
+  padding: 0 10px;
+  border-bottom-color: var(--face);
+}
+.tab-panel {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  padding: 6px;
+  border: 1px solid;
+  border-color: var(--hilite) var(--dark) var(--dark) var(--hilite);
+  box-shadow: inset -1px -1px var(--shadow);
+}
+
+/* ---- ライセンス ---- */
+.license-dlg {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  height: 100%;
+}
+.license-dlg .tabs {
+  flex: 1;
+}
+.license-text {
+  flex: 1;
+  width: 100%;
+  height: auto;
+  min-height: 0;
+  resize: none;
+  white-space: pre;
+  overflow: auto;
+}
+
+/* ---- ヘルプ ---- */
+.help-body {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  gap: 4px;
+  padding: 4px;
+}
+.help-nav {
+  display: flex;
+  flex-direction: column;
+  flex: none;
+  width: 230px;
+}
+.help-nav .tabs {
+  flex: 1;
+}
+.help-tree {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 2px;
+  background: #fff;
+}
+.help-node {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  width: 100%;
+  height: 20px;
+  padding: 0 2px;
+  border: 1px dotted transparent;
+  background: transparent;
+  text-align: left;
+  white-space: nowrap;
+  cursor: default;
+}
+.help-node.leaf {
+  padding-left: 20px;
+}
+.help-node.selected {
+  background: var(--sel);
+  color: var(--sel-text);
+}
+.help-node:focus-visible {
+  border-color: #000;
+  outline: none;
+}
+.help-search {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  flex: 1;
+  min-height: 0;
+}
+.help-search-row {
+  display: flex;
+  gap: 4px;
+}
+.help-empty {
+  padding: 4px;
+  color: #555;
+}
+.help-content {
+  flex: 1;
+  min-width: 0;
+  overflow: auto;
+  padding: 8px 14px 16px;
+  background: #fff;
+  line-height: 1.6;
+}
+.help-content h1 {
+  margin: 0 0 8px;
+  padding-bottom: 4px;
+  font-size: 16px;
+  color: #000080;
+  border-bottom: 1px solid var(--shadow);
+}
+.help-content h2 {
+  margin: 14px 0 4px;
+  font-size: 13px;
+  color: #000080;
+}
+.help-content h3 {
+  margin: 10px 0 2px;
+  font-size: 12px;
+}
+.help-content p {
+  margin: 4px 0;
+}
+.help-content ul,
+.help-content ol {
+  margin: 4px 0;
+  padding-left: 22px;
+}
+.help-content table {
+  margin: 6px 0;
+  border-collapse: collapse;
+}
+.help-content th,
+.help-content td {
+  padding: 2px 6px;
+  border: 1px solid var(--shadow);
+  text-align: left;
+  vertical-align: top;
+}
+.help-content th {
+  background: var(--face);
+  font-weight: normal;
+}
+.help-content code {
+  padding: 0 2px;
+  background: #f0f0f0;
+  font-family: var(--mono);
+}
+.help-content a {
+  color: #0000ee;
+}
+.help-note {
+  margin: 6px 0;
+  padding: 4px 8px;
+  background: #ffffe1;
+  border: 1px solid #000;
+}

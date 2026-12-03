@@ -379,6 +379,7 @@ export default function SettingsDialog(props: Props) {
   return (
     <Dialog
       title="接続の設定"
+      helpTopic="connect"
       width={700}
       height={700}
       onClose={props.onClose}
