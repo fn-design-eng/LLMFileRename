@@ -24,6 +24,7 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use tokio_util::sync::CancellationToken;
 
 /// 通常版のアプリの識別子（設定フォルダの名前）。Business 版の初回の取り込み元。
+#[cfg(feature = "bedrock")]
 const STANDARD_IDENTIFIER: &str = "local.llmfilerename.desktop";
 
 const PROGRESS_EVENT: &str = "rename://progress";
@@ -675,7 +676,8 @@ fn main() {
             let edition = if llm::BUSINESS { "Business 版" } else { "通常版" };
             log_line(&format!("起動 v{}（{edition}）", app.package_info().version));
             let store = Store::new(dir.clone());
-            if llm::BUSINESS {
+            #[cfg(feature = "bedrock")]
+            {
                 // 開発版を Bedrock で使っていた人の設定を、通常版の設定フォルダから 1 回だけ取り込む。
                 if let Some(old) = dir.parent().map(|p| p.join(STANDARD_IDENTIFIER)).filter(|old| old != &dir) {
                     match store.import_from_standard(&old) {

@@ -2,7 +2,9 @@
 
 use serde_json::Value;
 
-use crate::model::{ConnectionSettings, ModelCatalog, ModelChoice};
+#[cfg(feature = "bedrock")]
+use crate::model::ConnectionSettings;
+use crate::model::{ModelCatalog, ModelChoice};
 
 /// `configOptions` から id が一致するものを探す。
 pub(crate) fn find_option<'a>(result: &'a Value, id: &str) -> Option<&'a Value> {
@@ -113,12 +115,14 @@ pub(crate) fn codex_catalog(result: &Value) -> ModelCatalog {
 }
 
 /// Bedrock で選べる推論強度。
+#[cfg(feature = "bedrock")]
 pub(crate) fn bedrock_efforts() -> Vec<String> {
     super::bedrock::EFFORTS.iter().map(|e| (*e).to_owned()).collect()
 }
 
 /// Bedrock: 設定のモデル ID 一覧から作る。推論強度は全モデルに同じ選択肢を付ける
 /// （モデルが対応していない値を選ぶと、Bedrock のエラーとして案内する）。
+#[cfg(feature = "bedrock")]
 pub(crate) fn bedrock_catalog(settings: &ConnectionSettings) -> ModelCatalog {
     let models: Vec<ModelChoice> = settings
         .bedrock
@@ -138,6 +142,7 @@ pub(crate) fn bedrock_catalog(settings: &ConnectionSettings) -> ModelCatalog {
 }
 
 /// Bedrock で使うモデル ID（設定の選択 → 登録の先頭）。
+#[cfg(feature = "bedrock")]
 pub(crate) fn bedrock_model(settings: &ConnectionSettings) -> Option<String> {
     settings
         .model
@@ -199,6 +204,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "bedrock")]
     fn bedrock_catalog_uses_configured_ids() {
         let mut settings = ConnectionSettings::default();
         settings.bedrock.model_ids = vec!["m1".into(), " ".into(), "m2".into()];

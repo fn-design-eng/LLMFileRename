@@ -733,13 +733,10 @@ mod tests {
     #[tokio::test]
     async fn bedrock_agent_does_not_start_an_adapter() {
         let launch = super::super::Launch { check_login: false, ..Default::default() };
-        let _agent = super::super::Agent::start_with(&settings(), launch).await.unwrap();
-        #[cfg(feature = "subscription")]
-        assert!(_agent.connection.is_none());
+        super::super::Agent::start_with(&settings(), launch).await.unwrap();
     }
 
     /// Business 版: Bedrock 以外の接続先は、設定が書き換えられていても起動・確認・一覧の取得をしない。
-    #[cfg(not(feature = "subscription"))]
     #[tokio::test]
     async fn business_refuses_subscription_providers() {
         for provider in [Provider::ClaudeSubscription, Provider::ChatGptSubscription] {

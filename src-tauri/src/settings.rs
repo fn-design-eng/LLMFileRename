@@ -47,25 +47,21 @@ impl Store {
     pub fn load_settings(&self) -> ConnectionSettings {
         let mut settings: ConnectionSettings = read_json(&self.path("settings.json")).unwrap_or_default();
         settings.migrate();
-        if crate::llm::BUSINESS {
-            settings.restrict_to_bedrock();
-        }
+        settings.restrict_to_edition();
         settings
     }
 
     pub fn save_settings(&self, settings: &ConnectionSettings) -> Result<(), String> {
-        if crate::llm::BUSINESS {
-            let mut settings = settings.clone();
-            settings.restrict_to_bedrock();
-            return write_json(&self.path("settings.json"), &settings);
-        }
-        write_json(&self.path("settings.json"), settings)
+        let mut settings = settings.clone();
+        settings.restrict_to_edition();
+        write_json(&self.path("settings.json"), &settings)
     }
 
     /// Business 版の初回の起動: 通常版の設定フォルダ（`old`）から、Bedrock の設定・料金の設定・
     /// ルール/プリセット・履歴・Bedrock のモデル一覧を取り込む。サブスクの設定は取り込まない。
     /// 自分の settings.json が既にあれば何もしない（取り込みは 1 回だけ。取り込む物が無くても settings.json を作る）。
     /// 戻り値は取り込んだファイル名。
+    #[cfg(feature = "bedrock")]
     pub fn import_from_standard(&self, old: &Path) -> Result<Vec<&'static str>, String> {
         if self.path("settings.json").exists() {
             return Ok(Vec::new());
@@ -246,6 +242,7 @@ mod tests {
         assert!(store.cached_catalog(&codex).unwrap().catalog.default_model.is_none());
     }
 
+    #[cfg(feature = "bedrock")]
     #[test]
     fn business_imports_bedrock_settings_once() {
         let old = tempfile::tempdir().unwrap();
@@ -299,6 +296,25 @@ mod tests {
         let fresh = Store::new(empty.path().join("new"));
         assert!(fresh.import_from_standard(&empty.path().join("none")).unwrap().is_empty());
         assert!(empty.path().join("new").join("settings.json").is_file());
+    }
+
+    /// 通常版: 接続先が Bedrock の設定は Claude サブスクに切り替える（Bedrock の欄は残す）。
+    #[cfg(feature = "subscription")]
+    #[test]
+    fn standard_switches_bedrock_to_subscription_and_keeps_bedrock_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().to_path_buf());
+        let mut settings = ConnectionSettings { provider: Provider::ClaudeBedrock, model: Some("jp.anthropic.m".into()), ..ConnectionSettings::default() };
+        settings.bedrock.profile = "user1".into();
+        settings.defaults.claude_subscription.model = Some("sonnet".into());
+        write_json(&dir.path().join("settings.json"), &settings).unwrap();
+        let loaded = store.load_settings();
+        assert_eq!(loaded.provider, Provider::ClaudeSubscription);
+        assert_eq!(loaded.model.as_deref(), Some("sonnet"));
+        store.save_settings(&settings).unwrap();
+        let saved: ConnectionSettings = read_json(&dir.path().join("settings.json")).unwrap();
+        assert_eq!(saved.provider, Provider::ClaudeSubscription);
+        assert_eq!(saved.bedrock.profile, "user1");
     }
 
     #[test]

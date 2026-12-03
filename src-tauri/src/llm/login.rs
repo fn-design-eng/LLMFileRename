@@ -55,6 +55,7 @@ pub(crate) const CODEX_REMOVED_ENV: &[&str] = &[
 ];
 
 /// Bedrock 接続で外す、AWS の別経路の認証情報。
+#[cfg(feature = "bedrock")]
 pub(crate) const AWS_REMOVED_ENV: &[&str] = &[
     "AWS_ACCESS_KEY_ID",
     "AWS_SECRET_ACCESS_KEY",
@@ -109,6 +110,7 @@ pub(crate) async fn run_cli_raw<V: AsRef<std::ffi::OsStr>>(
     run_command(command, program, removed_env, set_env).await
 }
 
+#[cfg(feature = "bedrock")]
 /// 実行ファイル（aws.exe など）を、シェルを通さずに直接起動する。設定の値（プロファイル名など）を
 /// 引数に入れるときはこちらを使う（cmd.exe に解釈させない）。
 pub(crate) async fn run_exe_raw<V: AsRef<std::ffi::OsStr>>(
@@ -172,7 +174,10 @@ pub async fn check(settings: &ConnectionSettings) -> ConnectionCheck {
         Provider::ClaudeSubscription => check_claude().await,
         #[cfg(feature = "subscription")]
         Provider::ChatGptSubscription => check_codex().await,
+        #[cfg(feature = "bedrock")]
         Provider::ClaudeBedrock => check_bedrock(settings).await,
+        #[cfg(not(feature = "bedrock"))]
+        Provider::ClaudeBedrock => ng(super::SUBSCRIPTION_ONLY),
         #[cfg(not(feature = "subscription"))]
         Provider::ClaudeSubscription | Provider::ChatGptSubscription => ng(super::BEDROCK_ONLY),
     }
@@ -257,6 +262,7 @@ fn judge_codex(text: &str) -> ConnectionCheck {
 }
 
 /// Bedrock の設定値を検証する。
+#[cfg(feature = "bedrock")]
 pub(crate) fn validate_bedrock(settings: &ConnectionSettings) -> Result<(), String> {
     let bedrock = &settings.bedrock;
     if bedrock.profile.trim().is_empty() {
@@ -277,6 +283,7 @@ pub(crate) fn validate_bedrock(settings: &ConnectionSettings) -> Result<(), Stri
     Ok(())
 }
 
+#[cfg(feature = "bedrock")]
 async fn check_bedrock(settings: &ConnectionSettings) -> ConnectionCheck {
     if let Err(message) = validate_bedrock(settings) {
         return ng(message);
@@ -312,6 +319,7 @@ mod tests {
         assert!(!judge_codex("Not logged in").ok);
     }
 
+    #[cfg(feature = "bedrock")]
     #[test]
     fn bedrock_settings_are_validated() {
         let mut settings = ConnectionSettings { provider: Provider::ClaudeBedrock, ..Default::default() };

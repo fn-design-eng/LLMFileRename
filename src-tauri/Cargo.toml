@@ -1,16 +1,19 @@
 [package]
 name = "llm-file-rename"
-version = "0.0.1-dev18"
+version = "0.0.1-dev19"
 description = "LLMでファイルの中身を読み取り、ルールに沿ってファイル名を付け直すアプリ"
 license = "MIT"
 edition = "2021"
 rust-version = "1.94"
 
 [features]
-# 通常版（サブスク接続あり）。Business 版（Amazon Bedrock 専用）は `--no-default-features` でビルドし、
-# サブスク接続のコード（ACP・MCP サーバー・Codex の専用フォルダ）を exe に含めない。
+# どちらか片方だけを有効にする。
+# - subscription: 通常版（サブスク接続専用。ACP・MCP サーバー・Codex の専用フォルダ）。既定。
+# - bedrock: Business 版（Amazon Bedrock 専用）。`--no-default-features --features bedrock` でビルドする。
+# 使わない側の接続のコードは exe に含めない。
 default = ["subscription"]
 subscription = ["dep:axum", "dep:rmcp"]
+bedrock = ["dep:reqwest", "dep:aws-sigv4", "dep:aws-credential-types", "dep:percent-encoding"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
@@ -32,11 +35,11 @@ axum = { version = "0.8", optional = true }
 rmcp = { version = "3.12", features = ["transport-streamable-http-server"], optional = true }
 base64 = "0.22"
 
-# Amazon Bedrock 直結（InvokeModel）。TLS は Windows 標準（schannel）、署名は AWS 公式の SigV4。
-reqwest = { version = "0.13", default-features = false, features = ["native-tls", "http2", "system-proxy"] }
-aws-sigv4 = "1"
-aws-credential-types = "1"
-percent-encoding = "2"
+# Amazon Bedrock 直結（InvokeModel。Business 版だけ）。TLS は Windows 標準（schannel）、署名は AWS 公式の SigV4。
+reqwest = { version = "0.13", default-features = false, features = ["native-tls", "http2", "system-proxy"], optional = true }
+aws-sigv4 = { version = "1", optional = true }
+aws-credential-types = { version = "1", optional = true }
+percent-encoding = { version = "2", optional = true }
 
 # 中身の取り出し
 pdfium-render = { version = "=0.8.37", features = ["sync"] }

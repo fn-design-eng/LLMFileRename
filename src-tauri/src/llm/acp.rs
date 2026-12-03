@@ -23,12 +23,12 @@ use uuid::Uuid;
 
 use super::{
     codexhome, Launch,
-    login::{hide_console, AWS_REMOVED_ENV, CLAUDE_REMOVED_ENV, CODEX_REMOVED_ENV},
+    login::{hide_console, CLAUDE_REMOVED_ENV, CODEX_REMOVED_ENV},
     mcp::{
         ProposalEndpoint, PAGE_TOOL, QUALIFIED_PAGE_TOOL, QUALIFIED_REGION_TOOL, QUALIFIED_TOOL, REGION_TOOL,
         SERVER_NAME, TOOL_NAME,
     },
-    models::{bedrock_model, find_option, option_value, option_values, split_model_id},
+    models::{find_option, option_value, option_values, split_model_id},
 };
 use crate::model::{ConnectionSettings, Provider, TokenUsage};
 
@@ -265,6 +265,9 @@ pub(crate) struct Connection {
 impl Connection {
     /// アダプターを起動し、`initialize` まで済ませる。
     pub async fn spawn(settings: &ConnectionSettings, launch: &Launch) -> Result<Self, String> {
+        if settings.provider == Provider::ClaudeBedrock {
+            return Err(super::SUBSCRIPTION_ONLY.into());
+        }
         let adapter = Adapter::of(settings.provider);
         let entry = adapter_entry(adapter, launch).await?;
         let root = make_root()?;
@@ -422,19 +425,6 @@ impl Connection {
     }
 
     fn map_error(&self, method: &str, code: i64, detail: &str) -> String {
-        if self.provider == Provider::ClaudeBedrock {
-            if code == -32000 {
-                return "Bedrock の AWS SSO 認証に失敗しました。ターミナルで `aws sso login --profile <プロファイル名>` を実行してください。".into();
-            }
-            let lower = detail.to_ascii_lowercase();
-            if code == 403
-                || ["403", "accessdenied", "access denied", "explicit deny", "not authorized", "unauthorized"]
-                    .iter()
-                    .any(|needle| lower.contains(needle))
-            {
-                return "Bedrock からアクセスを拒否されました。モデル ID・リージョンの利用許可と、IAM の bedrock:InvokeModel 権限を確認してください。".into();
-            }
-        }
         if code == -32000 {
             return match self.adapter {
                 Adapter::Claude => "Claude にサインインしてください: claude auth login".into(),
@@ -521,11 +511,7 @@ impl Connection {
     }
 
     /// 新しい空フォルダーで新規セッションを開く。`mcp` が None なら MCP サーバーなし（モデル一覧の取得用）。
-    pub async fn new_session(
-        &mut self,
-        settings: &ConnectionSettings,
-        mcp: Option<&ProposalEndpoint>,
-    ) -> Result<Value, String> {
+    pub async fn new_session(&mut self, mcp: Option<&ProposalEndpoint>) -> Result<Value, String> {
         self.session_count += 1;
         let directory = self.root.join(format!("s{}", self.session_count));
         std::fs::create_dir_all(&directory)
@@ -540,17 +526,12 @@ impl Connection {
         };
         let mut params = json!({"cwd": directory, "mcpServers": servers});
         if self.adapter == Adapter::Claude {
-            let mut options = json!({
+            let options = json!({
                 "tools": [], "allowedTools": [QUALIFIED_TOOL, QUALIFIED_REGION_TOOL, QUALIFIED_PAGE_TOOL], "strictMcpConfig": true,
                 "settingSources": [], "settings": {"disableAllHooks": true},
                 "allowDangerouslySkipPermissions": false, "persistSession": false,
                 "promptSuggestions": false, "maxTurns": 6
             });
-            if self.provider == Provider::ClaudeBedrock {
-                if let Some(model) = bedrock_model(settings) {
-                    options["model"] = json!(model);
-                }
-            }
             params["_meta"] = json!({"claudeCode": {"options": options}});
         }
         let result = self.request("session/new", params).await?;
@@ -581,10 +562,7 @@ impl Connection {
 
     async fn apply_claude(&mut self, settings: &ConnectionSettings, created: &Value) -> Result<Applied, String> {
         let mut applied = Applied::default();
-        if self.provider == Provider::ClaudeBedrock {
-            // モデルは起動時の環境変数（ANTHROPIC_MODEL）で決まる。
-            applied.model = bedrock_model(settings);
-        } else {
+        {
             let selected = settings.model.as_deref().filter(|m| !m.is_empty());
             if let Some(model) = selected {
                 if !option_values(created, "model").iter().any(|value| value == model) {
@@ -898,23 +876,10 @@ fn apply_env(command: &mut Command, settings: &ConnectionSettings, adapter: Adap
                 command.env_remove(variable);
             }
         }
+        // 通常版は Bedrock に対応しない（Agent が起動前に断る）。ここに来ても API キー系を外して何もしない。
         Provider::ClaudeBedrock => {
-            for variable in CLAUDE_REMOVED_ENV.iter().chain(AWS_REMOVED_ENV) {
+            for variable in CLAUDE_REMOVED_ENV {
                 command.env_remove(variable);
-            }
-            let bedrock = &settings.bedrock;
-            command.env("AWS_EC2_METADATA_DISABLED", "true");
-            command.env("CLAUDE_CODE_USE_BEDROCK", "1");
-            command.env("AWS_PROFILE", &bedrock.profile);
-            command.env("AWS_DEFAULT_PROFILE", &bedrock.profile);
-            command.env("AWS_REGION", &bedrock.region);
-            command.env("AWS_DEFAULT_REGION", &bedrock.region);
-            if let Some(model) = bedrock_model(settings) {
-                command.env("ANTHROPIC_MODEL", model);
-            }
-            if !bedrock.small_fast_model_id.trim().is_empty() {
-                command.env("ANTHROPIC_SMALL_FAST_MODEL", &bedrock.small_fast_model_id);
-                command.env("ANTHROPIC_DEFAULT_HAIKU_MODEL", &bedrock.small_fast_model_id);
             }
         }
     }
