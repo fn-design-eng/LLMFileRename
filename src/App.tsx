@@ -14,11 +14,12 @@ import HistoryDialog from "./components/HistoryDialog";
 import { AboutDialog, RenameConfirmDialog } from "./components/SmallDialogs";
 import { MessageBox, type MessageSpec } from "./components/Dialog";
 import { PROVIDER_LABELS } from "./components/ui";
-import { BUSINESS } from "./edition";
+import { BUSINESS, PRODUCT_NAME } from "./edition";
+import LicenseDialog from "./components/LicenseDialog";
 import UsageDialog from "./components/UsageDialog";
 import TitleBar from "./components/TitleBar";
 
-type DialogName = "rules" | "settings" | "history" | "about" | "usage" | "rename" | null;
+type DialogName = "rules" | "settings" | "history" | "about" | "licenses" | "usage" | "rename" | null;
 
 export default function App() {
   const [initial, setInitial] = useState<AppState | null>(null);
@@ -154,6 +155,9 @@ function Shell({ initial }: { initial: AppState }) {
   };
 
   /** フォーカス行のファイルを開く（reveal ならフォルダを開いて選択）。 */
+  const openHelp = () => {
+    api.openHelp().catch((e) => showMessage({ kind: "error", title: "ヘルプ", text: errorMessage(e) }));
+  };
   const openFocused = (reveal: boolean) => {
     if (!focusRow) return;
     api.openPath(focusRow.file.path, reveal).catch((e) =>
@@ -191,11 +195,17 @@ function Shell({ initial }: { initial: AppState }) {
   const idle = !running && !busy;
 
   // ---- キーボードショートカット（ウィンドウ全体） ----
-  const actions = useRef({ list, beginRename, requestRename, openFocused, modalOpen, running, hasSel, idle });
-  actions.current = { list, beginRename, requestRename, openFocused, modalOpen, running, hasSel, idle };
+  const actions = useRef({ list, beginRename, requestRename, openFocused, openHelp, modalOpen, running, hasSel, idle });
+  actions.current = { list, beginRename, requestRename, openFocused, openHelp, modalOpen, running, hasSel, idle };
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const a = actions.current;
+      if (e.key === "F1") {
+        // ダイアログの中の F1 は、ダイアログがそのページのヘルプを開く。
+        e.preventDefault();
+        if (!a.modalOpen) a.openHelp();
+        return;
+      }
       if (a.modalOpen) return;
       const t = e.target as HTMLElement;
       const inField = !!t.closest("input, textarea, select, [contenteditable='true']");
@@ -304,7 +314,11 @@ function Shell({ initial }: { initial: AppState }) {
       id: "help",
       label: "ヘルプ",
       key: "H",
-      items: [{ id: "about", label: "バージョン情報…", onSelect: () => setDialog("about") }],
+      items: [
+        { id: "help-contents", label: "ヘルプの目次", shortcut: "F1", onSelect: openHelp },
+        { type: "sep", id: "h-s1" },
+        { id: "about", label: "バージョン情報…", onSelect: () => setDialog("about") },
+      ],
     },
   ];
 
@@ -380,7 +394,7 @@ function Shell({ initial }: { initial: AppState }) {
 
   return (
     <div className="app">
-      <TitleBar ruleName={preset?.name ?? ""} />
+      <TitleBar title={preset?.name ? `${PRODUCT_NAME} - ${preset.name}` : PRODUCT_NAME} />
       <MenuBar menus={menus} suspended={modalOpen} />
       <Toolbar
         actions={tools}
@@ -479,7 +493,8 @@ function Shell({ initial }: { initial: AppState }) {
       {dialog === "usage" && (
         <UsageDialog usage={list.runUsage} usdJpy={settings.pricing.usdJpy} onClose={() => setDialog(null)} />
       )}
-      {dialog === "about" && <AboutDialog version={initial.version} onClose={() => setDialog(null)} />}
+      {dialog === "about" && <AboutDialog version={initial.version} onClose={() => setDialog(null)} onLicenses={() => setDialog("licenses")} />}
+      {dialog === "licenses" && <LicenseDialog onClose={() => setDialog("about")} />}
       {dialog === "rename" && (
         <RenameConfirmDialog
           rows={confirmRows}

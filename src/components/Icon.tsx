@@ -13,7 +13,15 @@ export type IconName =
   | "warn"
   | "error"
   | "info"
-  | "question";
+  | "question"
+  | "back"
+  | "forward"
+  | "home"
+  | "panes"
+  | "help"
+  | "book"
+  | "bookOpen"
+  | "page";
 
 const PAGE = "M3.5 1.5h6l3 3v10h-9z";
 
@@ -30,6 +38,46 @@ export function Icon({ name, size = 16 }: { name: IconName; size?: number }) {
       strokeLinejoin="round"
       strokeLinecap="round"
     >
+      {name === "back" && <path d="M7.5 3L2.5 8l5 5V10h6V6h-6z" fill="#3c78d8" stroke="#1c3f7a" />}
+      {name === "forward" && <path d="M8.5 3l5 5-5 5V10h-6V6h6z" fill="#3c78d8" stroke="#1c3f7a" />}
+      {name === "home" && (
+        <>
+          <path d="M1.5 8L8 2l6.5 6" stroke="#7a1010" />
+          <path d="M3.5 7.5v6h9v-6" fill="#f3e6c4" stroke="#6b5a2e" />
+          <rect x="6.5" y="9.5" width="3" height="4" fill="#a0522d" stroke="#5a2e12" />
+        </>
+      )}
+      {name === "panes" && (
+        <>
+          <rect x="1.5" y="2.5" width="13" height="11" fill="#fff" stroke="#404040" />
+          <rect x="1.5" y="2.5" width="5" height="11" fill="#dfe8f6" stroke="#404040" />
+        </>
+      )}
+      {name === "help" && (
+        <>
+          <circle cx="8" cy="8" r="6.5" fill="#fff" stroke="#1c3f7a" />
+          <path d="M6 6.2a2 2 0 1 1 2.8 1.8c-.6.3-.8.7-.8 1.4" stroke="#1c3f7a" />
+          <circle cx="8" cy="11.6" r=".6" fill="#1c3f7a" stroke="#1c3f7a" />
+        </>
+      )}
+      {name === "book" && (
+        <>
+          <rect x="3.5" y="2.5" width="9" height="11" fill="#5a7fc2" stroke="#1c3f7a" />
+          <path d="M5.5 2.5v11" stroke="#1c3f7a" />
+        </>
+      )}
+      {name === "bookOpen" && (
+        <>
+          <path d="M1.5 4.5c2-1 4.5-1 6.5 0v9c-2-1-4.5-1-6.5 0z" fill="#fff" stroke="#1c3f7a" />
+          <path d="M14.5 4.5c-2-1-4.5-1-6.5 0v9c2-1 4.5-1 6.5 0z" fill="#fff" stroke="#1c3f7a" />
+        </>
+      )}
+      {name === "page" && (
+        <>
+          <path d={PAGE} fill="#fff" stroke="#404040" />
+          <path d="M5.5 7.5h5M5.5 9.5h5M5.5 11.5h3" stroke="#3c78d8" />
+        </>
+      )}
       {name === "addFile" && (
         <>
           <path d={PAGE} fill="#fff" stroke="#404040" />

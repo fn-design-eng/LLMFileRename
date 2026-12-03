@@ -173,6 +173,7 @@ export default function RulesDialog(props: Props) {
     <>
       <Dialog
         title="ルールの編集"
+        helpTopic="rules"
         width={900}
         height={640}
         onClose={props.onClose}

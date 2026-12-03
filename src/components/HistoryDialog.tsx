@@ -91,6 +91,7 @@ export default function HistoryDialog(props: {
     <>
       <Dialog
         title="履歴と元に戻す"
+        helpTopic="history"
         width={760}
         height={540}
         onClose={props.onClose}

@@ -1,5 +1,6 @@
 import { useEffect, useRef, type ReactNode } from "react";
 import { Icon, type IconName } from "./Icon";
+import { api } from "../api";
 
 const FOCUSABLE =
   "button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex='-1'])";
@@ -47,6 +48,8 @@ export function Dialog(props: {
   /** 入力欄で Enter を押したときの既定の操作（OK 相当） */
   onEnter?: () => void;
   focus?: "body" | "footer";
+  /** F1 で開くヘルプのページ名（無ければヘルプの最初のページ） */
+  helpTopic?: string;
   children: ReactNode;
   footer: ReactNode;
 }) {
@@ -56,6 +59,11 @@ export function Dialog(props: {
   const onKeyDown = (e: React.KeyboardEvent) => {
     // 背後のキー操作（メニューや一覧）に伝えない
     e.stopPropagation();
+    if (e.key === "F1") {
+      e.preventDefault();
+      void api.openHelp(props.helpTopic).catch(() => undefined);
+      return;
+    }
     if (e.key === "Escape") {
       e.preventDefault();
       props.onClose();

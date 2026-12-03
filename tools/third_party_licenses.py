@@ -2,8 +2,9 @@
 # -*- coding: utf-8 -*-
 """配布する exe 向けの THIRD_PARTY_LICENSES.txt を生成する。
 
-使い方: python tools/third_party_licenses.py <出力ファイルのパス>
+使い方: python tools/third_party_licenses.py <出力ファイルのパス> [--edition standard|business]
 
+- 版（standard＝通常版、business＝Business 版）ごとに、その版の exe に入るクレートだけを載せる。
 - Rust クレート: cargo metadata の依存グラフ（通常依存のみ）をたどる。
 - 画面側: package.json の dependencies と、その推移的な本番依存を node_modules から集める。
 - PDFium: pdfium.dll のライセンスは同梱の pdfium-licenses フォルダを参照させる。
@@ -58,12 +59,18 @@ def package_version():
     return "不明"
 
 
-def rust_crates():
+EDITIONS = {
+    "standard": ("LLMFileRename", []),
+    "business": ("LLMFileRename Business", ["--no-default-features", "--features", "bedrock"]),
+}
+
+
+def rust_crates(feature_args):
     cmd = [
         "cargo", "metadata", "--format-version", "1",
         "--manifest-path", os.path.join(ROOT, "src-tauri", "Cargo.toml"),
         "--filter-platform", TARGET,
-    ]
+    ] + feature_args
     res = subprocess.run(cmd, capture_output=True, check=True)
     meta = json.loads(res.stdout.decode("utf-8"))
     pkgs = {p["id"]: p for p in meta["packages"]}
@@ -138,22 +145,28 @@ def npm_license_expr(pj):
 
 
 def main():
-    if len(sys.argv) != 2:
-        print("使い方: python tools/third_party_licenses.py <出力ファイルのパス>", file=sys.stderr)
+    args = sys.argv[1:]
+    edition = "standard"
+    if len(args) == 3 and args[1] == "--edition" and args[2] in EDITIONS:
+        edition = args[2]
+        args = args[:1]
+    if len(args) != 1:
+        print("使い方: python tools/third_party_licenses.py <出力ファイルのパス> [--edition standard|business]", file=sys.stderr)
         return 2
-    out_path = os.path.abspath(sys.argv[1])
+    out_path = os.path.abspath(args[0])
     version = package_version()
+    product, feature_args = EDITIONS[edition]
 
     lines = []
     w = lines.append
-    w("LLMFileRename %s - サードパーティのライセンス" % version)
+    w("%s %s - サードパーティのライセンス" % (product, version))
     w("")
-    w("このファイルは、LLMFileRename に組み込まれている（または同梱している）第三者のソフトウェアの")
+    w("このファイルは、%s に組み込まれている（または同梱している）第三者のソフトウェアの" % product)
     w("ライセンスを記載したものです。")
     w("")
 
     # Rust クレート
-    crates = rust_crates()
+    crates = rust_crates(feature_args)
     no_license = []
     w(SEP)
     w("Rust クレート（%d 件）" % len(crates))

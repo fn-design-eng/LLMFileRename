@@ -28,6 +28,10 @@ export function errorMessage(e: unknown): string {
 
 export const api = {
   getState: () => invoke<AppState>("get_state"),
+  /** ヘルプを開く（topic はページ名。省略すると最初のページ） */
+  openHelp: (topic?: string) => invoke<void>("open_help", { topic: topic ?? null }),
+  /** 本アプリと第三者のソフトウェアのライセンス（exe に埋め込んだもの） */
+  licenses: () => invoke<{ app: string; thirdParty: string }>("licenses"),
   saveSettings: (settings: ConnectionSettings) => invoke<void>("save_settings", { settings }),
   savePresets: (presets: RulePreset[], selectedPresetId: string) =>
     invoke<void>("save_presets", { presets, selectedPresetId }),

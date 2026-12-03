@@ -2,7 +2,6 @@ import { useEffect, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import iconUrl from "../assets/icon-16.png";
 import { PopupMenu, type MenuEntry } from "./Menu";
-import { PRODUCT_NAME } from "../edition";
 
 function win() {
   try {
@@ -13,7 +12,7 @@ function win() {
 }
 
 /** クラシック風のタイトルバー（OS 標準の枠は無効にしている）。ドラッグで移動、ダブルクリックで最大化。 */
-export default function TitleBar({ ruleName }: { ruleName: string }) {
+export default function TitleBar({ title }: { title: string }) {
   const [maximized, setMaximized] = useState(false);
   const [active, setActive] = useState(true);
   const [sysMenu, setSysMenu] = useState<{ x: number; y: number } | null>(null);
@@ -78,8 +77,7 @@ export default function TitleBar({ ruleName }: { ruleName: string }) {
         <img src={iconUrl} width={16} height={16} alt="" draggable={false} />
       </button>
       <span className="tt-text" data-tauri-drag-region>
-        {PRODUCT_NAME}
-        {ruleName ? ` - ${ruleName}` : ""}
+        {title}
       </span>
       <div className="tt-btns" onDoubleClick={(e) => e.stopPropagation()}>
         <button type="button" className="tt-btn" aria-label="最小化" title="最小化" tabIndex={-1} onMouseDown={(e) => e.preventDefault()} onClick={minimize}>
