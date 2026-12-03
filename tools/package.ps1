@@ -1,6 +1,9 @@
-# 配布アーカイブ（zip / 7z）を作る。使い方: pwsh tools\package.ps1 [-SkipBuild] [-PdfiumDir <フォルダ>] [-Replace]
+# 配布アーカイブ（zip / 7z）を作る。使い方: pwsh tools\package.ps1 [-Edition All|Standard|Business] [-SkipBuild] [-PdfiumDir <フォルダ>] [-Replace]
+# 通常版（LLMFileRename）と Business 版（LLMFileRenameBusiness、Amazon Bedrock 専用）を、版ごとにビルドしてアーカイブにする。
 # 同じ版のアーカイブが既にあるときは止まる。-Replace を付けると、新しいものを別名で作り終えてから置き換える。
 param(
+    [ValidateSet('All', 'Standard', 'Business')]
+    [string]$Edition = 'All',
     [switch]$SkipBuild,
     [string]$PdfiumDir = '',
     [switch]$Replace
@@ -23,22 +26,38 @@ foreach ($line in Get-Content -LiteralPath (Join-Path $root 'src-tauri\Cargo.tom
 if (-not $version) { throw 'src-tauri\Cargo.toml からバージョンを読み取れませんでした。' }
 Write-Host "バージョン: $version"
 
-$base = "LLMFileRename-v$version-windows-x64"
-$zipPath = Join-Path $root "dist\$base.zip"
-$sevenPath = Join-Path $root "dist\$base.7z"
-$existing = @($zipPath, $sevenPath) | Where-Object { Test-Path -LiteralPath $_ }
-if ($existing -and -not $Replace) {
-    throw "同じ版のアーカイブが既にあります（$($existing -join ', ')）。作り直すときは -Replace を付けてください。"
+# 版ごとの設定。Business 版はサブスク接続のコードを含めず（--no-default-features）、識別子・製品名を分ける
+# （tauri.business.conf.json）。通常版の exe を上書きしないよう、ビルドの出力先も分ける。
+$editions = @(
+    [pscustomobject]@{ Key = 'Standard'; Name = 'LLMFileRename'; TargetDir = (Join-Path $root 'src-tauri\target'); Args = @() },
+    [pscustomobject]@{
+        Key = 'Business'; Name = 'LLMFileRenameBusiness'; TargetDir = (Join-Path $root 'src-tauri\target\business')
+        Args = @('--config', (Join-Path $root 'src-tauri\tauri.business.conf.json'), '--', '--no-default-features')
+    }
+) | Where-Object { $Edition -eq 'All' -or $_.Key -eq $Edition }
+
+function Invoke-EditionBuild($ed) {
+    $saved = $env:CARGO_TARGET_DIR
+    try {
+        $env:CARGO_TARGET_DIR = $ed.TargetDir
+        npm run tauri build -- --no-bundle @($ed.Args)
+        if ($LASTEXITCODE -ne 0) { throw "$($ed.Name) のビルドに失敗しました (終了コード $LASTEXITCODE)。" }
+    } finally {
+        $env:CARGO_TARGET_DIR = $saved
+    }
 }
 
-# 2. ビルド
-if (-not $SkipBuild) {
-    Push-Location $root
-    try {
-        npm run tauri build -- --no-bundle
-        if ($LASTEXITCODE -ne 0) { throw "ビルドに失敗しました (終了コード $LASTEXITCODE)。" }
-    } finally {
-        Pop-Location
+# exe が版どおりにビルドされているかを確かめる（Business 版にサブスク接続のコードが入っていないこと）。
+# サブスク接続のコードにだけある文字列で見分ける。
+function Assert-Edition($ed, $exe) {
+    $text = [System.Text.Encoding]::Latin1.GetString([System.IO.File]::ReadAllBytes($exe))
+    $subscription = @('LLMFR_ADAPTER_KIND', 'claude-agent-acp', 'mcp__llmfr__') | Where-Object { $text.Contains($_) }
+    $hasBusinessId = $text.Contains('local.llmfilerename.business')
+    if ($ed.Key -eq 'Business') {
+        if ($subscription) { throw "Business 版の exe にサブスク接続のコードが含まれています（$($subscription -join ', ')）。ビルドの指定を確かめてください。" }
+        if (-not $hasBusinessId) { throw 'Business 版の exe に Business 版の識別子が含まれていません。ビルドの指定を確かめてください。' }
+    } else {
+        if (-not $subscription -or $hasBusinessId) { throw '通常版の exe が通常版としてビルドされていません。ビルドの指定を確かめてください。' }
     }
 }
 
@@ -49,79 +68,112 @@ if ($cmd) { $sevenZip = $cmd.Source }
 elseif (Test-Path 'C:\Program Files\7-Zip\7z.exe') { $sevenZip = 'C:\Program Files\7-Zip\7z.exe' }
 if (-not $sevenZip) { throw '7-Zip (7z.exe) が見つかりません。インストールするか PATH を通してください。' }
 
-# 3. ステージング
-$exe = Join-Path $root 'src-tauri\target\release\llm-file-rename.exe'
-if (-not (Test-Path -LiteralPath $exe)) { throw "ビルド済みの exe が見つかりません: $exe" }
-$pdfiumDll = Join-Path $PdfiumDir 'pdfium.dll'
-$pdfiumLic = Join-Path $PdfiumDir 'pdfium-licenses'
-if (-not (Test-Path -LiteralPath $pdfiumDll)) { throw "pdfium.dll が見つかりません: $pdfiumDll (-PdfiumDir で指定できます)" }
-if (-not (Test-Path -LiteralPath $pdfiumLic)) { throw "pdfium-licenses フォルダが見つかりません: $pdfiumLic (-PdfiumDir で指定できます)" }
-
-$dist = Join-Path $root 'dist'
-$stage = Join-Path $dist 'LLMFileRename'
-if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force }
-New-Item -ItemType Directory -Path $stage | Out-Null
-
-Copy-Item -LiteralPath $exe -Destination (Join-Path $stage 'LLMFileRename.exe')
-Copy-Item -LiteralPath $pdfiumDll -Destination (Join-Path $stage 'pdfium.dll')
-Copy-Item -LiteralPath $pdfiumLic -Destination (Join-Path $stage 'pdfium-licenses') -Recurse
-Copy-Item -LiteralPath (Join-Path $root 'LICENSE') -Destination (Join-Path $stage 'LICENSE.txt')
-
-python (Join-Path $PSScriptRoot 'third_party_licenses.py') (Join-Path $stage 'THIRD_PARTY_LICENSES.txt')
-if ($LASTEXITCODE -ne 0) { throw 'THIRD_PARTY_LICENSES.txt の生成に失敗しました。' }
-
-$guide = Join-Path $root 'docs\LLMFileRename_使い方ガイド.pptx'
-if (Test-Path -LiteralPath $guide) {
-    Copy-Item -LiteralPath $guide -Destination $stage
-} else {
-    Write-Warning '使い方ガイド (docs\LLMFileRename_使い方ガイド.pptx) が無いため、アーカイブに含めません。'
-}
-
-$presets = Join-Path $root 'presets'
-if (Test-Path -LiteralPath $presets) {
-    Copy-Item -LiteralPath $presets -Destination (Join-Path $stage 'presets') -Recurse
-} else {
-    Write-Host 'presets フォルダが無いため、含めません。'
-}
-
-$samples = Join-Path $root 'samples'
-if (Test-Path -LiteralPath $samples) {
-    Copy-Item -LiteralPath $samples -Destination (Join-Path $stage 'samples') -Recurse
-}
-
-# 4. アーカイブ作成（解凍すると LLMFileRename\ フォルダが 1 つできる）
-# まず別名（.new）で両方を作り、両方できてから置き換える（途中で失敗しても既存のアーカイブは残る）。
-$zipNew = "$zipPath.new.zip"
-$sevenNew = "$sevenPath.new.7z"
-foreach ($p in @($zipNew, $sevenNew)) {
-    if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Force }
-}
-try {
-    Compress-Archive -LiteralPath $stage -DestinationPath $zipNew -CompressionLevel Optimal
-    Push-Location $dist
-    try {
-        & $sevenZip a -t7z -mx=9 $sevenNew 'LLMFileRename' | Out-Null
-        if ($LASTEXITCODE -ne 0) { throw "7z の作成に失敗しました (終了コード $LASTEXITCODE)。" }
-    } finally {
-        Pop-Location
+# 先に、すべての版について既存のアーカイブを確かめる（途中の版で止まらないように）
+foreach ($ed in $editions) {
+    foreach ($ext in @('zip', '7z')) {
+        $p = Join-Path $root "dist\$($ed.Name)-v$version-windows-x64.$ext"
+        if ((Test-Path -LiteralPath $p) -and -not $Replace) {
+            throw "同じ版のアーカイブが既にあります（$p）。作り直すときは -Replace を付けてください。"
+        }
     }
-    & $sevenZip t $zipNew | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw "作成した zip の検査に失敗しました (終了コード $LASTEXITCODE)。" }
-    & $sevenZip t $sevenNew | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw "作成した 7z の検査に失敗しました (終了コード $LASTEXITCODE)。" }
-} catch {
+}
+
+foreach ($ed in $editions) {
+    Write-Host ''
+    Write-Host "== $($ed.Name) =="
+    $base = "$($ed.Name)-v$version-windows-x64"
+    $zipPath = Join-Path $root "dist\$base.zip"
+    $sevenPath = Join-Path $root "dist\$base.7z"
+    $existing = @($zipPath, $sevenPath) | Where-Object { Test-Path -LiteralPath $_ }
+    if ($existing -and -not $Replace) {
+        throw "同じ版のアーカイブが既にあります（$($existing -join ', ')）。作り直すときは -Replace を付けてください。"
+    }
+
+    # 2. ビルド
+    if (-not $SkipBuild) {
+        Push-Location $root
+        try {
+            Invoke-EditionBuild $ed
+        } finally {
+            Pop-Location
+        }
+    }
+
+    # 3. ステージング
+    $exe = Join-Path $ed.TargetDir 'release\llm-file-rename.exe'
+    if (-not (Test-Path -LiteralPath $exe)) { throw "ビルド済みの exe が見つかりません: $exe" }
+    Assert-Edition $ed $exe
+    $pdfiumDll = Join-Path $PdfiumDir 'pdfium.dll'
+    $pdfiumLic = Join-Path $PdfiumDir 'pdfium-licenses'
+    if (-not (Test-Path -LiteralPath $pdfiumDll)) { throw "pdfium.dll が見つかりません: $pdfiumDll (-PdfiumDir で指定できます)" }
+    if (-not (Test-Path -LiteralPath $pdfiumLic)) { throw "pdfium-licenses フォルダが見つかりません: $pdfiumLic (-PdfiumDir で指定できます)" }
+
+    $dist = Join-Path $root 'dist'
+    $stage = Join-Path $dist $ed.Name
+    if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force }
+    New-Item -ItemType Directory -Path $stage | Out-Null
+
+    Copy-Item -LiteralPath $exe -Destination (Join-Path $stage "$($ed.Name).exe")
+    Copy-Item -LiteralPath $pdfiumDll -Destination (Join-Path $stage 'pdfium.dll')
+    Copy-Item -LiteralPath $pdfiumLic -Destination (Join-Path $stage 'pdfium-licenses') -Recurse
+    Copy-Item -LiteralPath (Join-Path $root 'LICENSE') -Destination (Join-Path $stage 'LICENSE.txt')
+
+    python (Join-Path $PSScriptRoot 'third_party_licenses.py') (Join-Path $stage 'THIRD_PARTY_LICENSES.txt')
+    if ($LASTEXITCODE -ne 0) { throw 'THIRD_PARTY_LICENSES.txt の生成に失敗しました。' }
+
+    $guide = Join-Path $root 'docs\LLMFileRename_使い方ガイド.pptx'
+    if (Test-Path -LiteralPath $guide) {
+        Copy-Item -LiteralPath $guide -Destination $stage
+    } else {
+        Write-Warning '使い方ガイド (docs\LLMFileRename_使い方ガイド.pptx) が無いため、アーカイブに含めません。'
+    }
+
+    $presets = Join-Path $root 'presets'
+    if (Test-Path -LiteralPath $presets) {
+        Copy-Item -LiteralPath $presets -Destination (Join-Path $stage 'presets') -Recurse
+    } else {
+        Write-Host 'presets フォルダが無いため、含めません。'
+    }
+
+    $samples = Join-Path $root 'samples'
+    if (Test-Path -LiteralPath $samples) {
+        Copy-Item -LiteralPath $samples -Destination (Join-Path $stage 'samples') -Recurse
+    }
+
+    # 4. アーカイブ作成（解凍すると版のフォルダ（LLMFileRename\ または LLMFileRenameBusiness\）が 1 つできる）
+    # まず別名（.new）で両方を作り、両方できてから置き換える（途中で失敗しても既存のアーカイブは残る）。
+    $zipNew = "$zipPath.new.zip"
+    $sevenNew = "$sevenPath.new.7z"
     foreach ($p in @($zipNew, $sevenNew)) {
         if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Force }
     }
-    throw
-}
-Move-Item -LiteralPath $zipNew -Destination $zipPath -Force
-Move-Item -LiteralPath $sevenNew -Destination $sevenPath -Force
+    try {
+        Compress-Archive -LiteralPath $stage -DestinationPath $zipNew -CompressionLevel Optimal
+        Push-Location $dist
+        try {
+            & $sevenZip a -t7z -mx=9 $sevenNew $ed.Name | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "7z の作成に失敗しました (終了コード $LASTEXITCODE)。" }
+        } finally {
+            Pop-Location
+        }
+        & $sevenZip t $zipNew | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "作成した zip の検査に失敗しました (終了コード $LASTEXITCODE)。" }
+        & $sevenZip t $sevenNew | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "作成した 7z の検査に失敗しました (終了コード $LASTEXITCODE)。" }
+    } catch {
+        foreach ($p in @($zipNew, $sevenNew)) {
+            if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Force }
+        }
+        throw
+    }
+    Move-Item -LiteralPath $zipNew -Destination $zipPath -Force
+    Move-Item -LiteralPath $sevenNew -Destination $sevenPath -Force
 
-# 5. 結果表示
-Write-Host ''
-Write-Host '作成したアーカイブ:'
-foreach ($p in @($zipPath, $sevenPath)) {
-    $size = (Get-Item -LiteralPath $p).Length
-    Write-Host ('  {0}  ({1:N1} MB)' -f $p, ($size / 1MB))
+    # 5. 結果表示
+    Write-Host ''
+    Write-Host '作成したアーカイブ:'
+    foreach ($p in @($zipPath, $sevenPath)) {
+        $size = (Get-Item -LiteralPath $p).Length
+        Write-Host ('  {0}  ({1:N1} MB)' -f $p, ($size / 1MB))
+    }
 }

@@ -17,7 +17,8 @@ use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 use serde_json::{json, Map, Value};
 
 use super::login::{run_exe_raw, AWS_REMOVED_ENV};
-use super::mcp::{self, PAGE_TOOL, REGION_TOOL, TOOL_NAME};
+use super::models::bedrock_model;
+use super::tools::{self, PAGE_TOOL, REGION_TOOL, TOOL_NAME};
 use super::{not_registered, pricing, ProposalInput, RawProposal};
 use crate::model::{ConnectionSettings, Provider, TokenUsage};
 
@@ -322,11 +323,11 @@ async fn invoke(settings: &ConnectionSettings, model_id: &str, body: &Value) -> 
 fn tool_definitions(input: &ProposalInput) -> Vec<Value> {
     let mut tools = vec![json!({
         "name": TOOL_NAME,
-        "description": mcp::PROPOSE_DESCRIPTION,
-        "input_schema": mcp::propose_schema(),
+        "description": tools::PROPOSE_DESCRIPTION,
+        "input_schema": tools::propose_schema(),
     })];
     if let Some(source) = &input.visual {
-        for (name, description, schema) in mcp::view_tool_specs(source.is_pdf()) {
+        for (name, description, schema) in tools::view_tool_specs(source.is_pdf()) {
             tools.push(json!({"name": name, "description": description, "input_schema": schema}));
         }
     }
@@ -367,7 +368,7 @@ pub(crate) async fn propose(
     input: &ProposalInput,
     shared: Arc<Mutex<TokenUsage>>,
 ) -> Result<RawProposal, String> {
-    let model_id = super::acp::bedrock_model(settings).ok_or("Bedrock のモデル ID を 1 つ以上登録してください。")?;
+    let model_id = bedrock_model(settings).ok_or("Bedrock のモデル ID を 1 つ以上登録してください。")?;
     let model = model_id.as_str();
     converse(settings, input, model, shared, move |body| async move { invoke(settings, model, &body).await }).await
 }
@@ -492,7 +493,7 @@ where
             let name = call["name"].as_str().unwrap_or_default();
             let arguments: Map<String, Value> = call["input"].as_object().cloned().unwrap_or_default();
             if name == TOOL_NAME {
-                match mcp::validate(&arguments) {
+                match tools::validate(&arguments) {
                     Ok(proposed) => {
                         return Ok(RawProposal {
                             name: proposed.name,
@@ -505,7 +506,7 @@ where
                     Err(error) => results.push(tool_error(&id, &error)),
                 }
             } else if name == PAGE_TOOL || name == REGION_TOOL {
-                match mcp::view_image(input.visual.clone(), name, arguments).await {
+                match tools::view_image(input.visual.clone(), name, arguments).await {
                     Ok(view) => results.push(json!({
                         "type": "tool_result",
                         "tool_use_id": id,
@@ -732,8 +733,23 @@ mod tests {
     #[tokio::test]
     async fn bedrock_agent_does_not_start_an_adapter() {
         let launch = super::super::Launch { check_login: false, ..Default::default() };
-        let agent = super::super::Agent::start_with(&settings(), launch).await.unwrap();
-        assert!(agent.connection.is_none());
+        let _agent = super::super::Agent::start_with(&settings(), launch).await.unwrap();
+        #[cfg(feature = "subscription")]
+        assert!(_agent.connection.is_none());
+    }
+
+    /// Business 版: Bedrock 以外の接続先は、設定が書き換えられていても起動・確認・一覧の取得をしない。
+    #[cfg(not(feature = "subscription"))]
+    #[tokio::test]
+    async fn business_refuses_subscription_providers() {
+        for provider in [Provider::ClaudeSubscription, Provider::ChatGptSubscription] {
+            let settings = ConnectionSettings { provider, ..ConnectionSettings::default() };
+            let launch = super::super::Launch { check_login: false, ..Default::default() };
+            let error = super::super::Agent::start_with(&settings, launch.clone()).await.err().unwrap();
+            assert_eq!(error, super::super::BEDROCK_ONLY);
+            assert!(!super::super::check_connection(&settings).await.ok);
+            assert_eq!(super::super::load_models_with(&settings, &launch).await.unwrap_err(), super::super::BEDROCK_ONLY);
+        }
     }
 
     #[test]

@@ -23,6 +23,9 @@ use settings::{PresetFile, Store};
 use tauri::{AppHandle, Emitter, Manager, State};
 use tokio_util::sync::CancellationToken;
 
+/// 通常版のアプリの識別子（設定フォルダの名前）。Business 版の初回の取り込み元。
+const STANDARD_IDENTIFIER: &str = "local.llmfilerename.desktop";
+
 const PROGRESS_EVENT: &str = "rename://progress";
 const FINISHED_EVENT: &str = "rename://finished";
 
@@ -41,6 +44,8 @@ struct InitialState {
     presets: Vec<RulePreset>,
     selected_preset_id: String,
     version: String,
+    /// Business 版（Amazon Bedrock 専用）か。画面のビルドの版と食い違っていないかの確認にも使う。
+    business: bool,
 }
 
 #[derive(Clone, Serialize)]
@@ -78,6 +83,7 @@ fn get_state(app: AppHandle, state: State<'_, AppState>) -> InitialState {
         presets: presets.presets,
         selected_preset_id: presets.selected_preset_id,
         version: app.package_info().version.to_string(),
+        business: llm::BUSINESS,
     }
 }
 
@@ -666,8 +672,20 @@ fn main() {
                 .filter(|p| p.is_file());
             let _ = std::fs::create_dir_all(&dir);
             let _ = LOG_PATH.set(dir.join("llmfr.log"));
-            log_line(&format!("起動 v{}", app.package_info().version));
-            app.manage(AppState { store: Store::new(dir), running: Mutex::new(None), pdfium_dll });
+            let edition = if llm::BUSINESS { "Business 版" } else { "通常版" };
+            log_line(&format!("起動 v{}（{edition}）", app.package_info().version));
+            let store = Store::new(dir.clone());
+            if llm::BUSINESS {
+                // 開発版を Bedrock で使っていた人の設定を、通常版の設定フォルダから 1 回だけ取り込む。
+                if let Some(old) = dir.parent().map(|p| p.join(STANDARD_IDENTIFIER)).filter(|old| old != &dir) {
+                    match store.import_from_standard(&old) {
+                        Ok(files) if !files.is_empty() => log_line(&format!("通常版の設定を取り込みました（{}）", files.join("、"))),
+                        Ok(_) => {}
+                        Err(error) => log_line(&format!("通常版の設定を取り込めませんでした: {error}")),
+                    }
+                }
+            }
+            app.manage(AppState { store, running: Mutex::new(None), pdfium_dll });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![

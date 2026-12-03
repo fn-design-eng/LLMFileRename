@@ -1,10 +1,16 @@
 [package]
 name = "llm-file-rename"
-version = "0.0.1-dev17"
+version = "0.0.1-dev18"
 description = "LLMでファイルの中身を読み取り、ルールに沿ってファイル名を付け直すアプリ"
 license = "MIT"
 edition = "2021"
 rust-version = "1.94"
+
+[features]
+# 通常版（サブスク接続あり）。Business 版（Amazon Bedrock 専用）は `--no-default-features` でビルドし、
+# サブスク接続のコード（ACP・MCP サーバー・Codex の専用フォルダ）を exe に含めない。
+default = ["subscription"]
+subscription = ["dep:axum", "dep:rmcp"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
@@ -21,9 +27,9 @@ serde_json = "1"
 uuid = { version = "1", features = ["v4"] }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 
-# ACP / MCP
-axum = "0.8"
-rmcp = { version = "3.12", features = ["transport-streamable-http-server"] }
+# ACP / MCP（通常版だけ）
+axum = { version = "0.8", optional = true }
+rmcp = { version = "3.12", features = ["transport-streamable-http-server"], optional = true }
 base64 = "0.22"
 
 # Amazon Bedrock 直結（InvokeModel）。TLS は Windows 標準（schannel）、署名は AWS 公式の SigV4。

@@ -4,8 +4,7 @@ import type { CachedCatalog, ConnectionSettings, ModelPrice, Provider } from "..
 import { Dialog, type MessageSpec } from "./Dialog";
 import { Icon } from "./Icon";
 import { PROVIDER_LABELS, effortsFor } from "./ui";
-
-const PROVIDERS: Provider[] = ["claudeSubscription", "claudeBedrock", "chatGptSubscription"];
+import { BUSINESS, PROVIDERS } from "../edition";
 const PROVIDER_HINT: Record<Provider, string> = {
   claudeSubscription: "Claude Code に claude.ai のアカウントでサインインしている必要があります（API 料金は発生しません）。",
   claudeBedrock: "AWS CLI のプロファイル（SSO など）の認証で Amazon Bedrock を直接呼び出します（AWS CLI v2 が必要）。AWS の利用料金が発生します。",
@@ -395,7 +394,9 @@ export default function SettingsDialog(props: Props) {
     >
       <div className="settings">
         <div className="hint settings-intro">
-          起動時に使う接続先を選び、接続先ごとに「起動時に選ばれるモデルと推論強度（規定）」を決めます。
+          {BUSINESS
+            ? "Amazon Bedrock の接続と「起動時に選ばれるモデルと推論強度（規定）」を決めます。この版の接続先は Amazon Bedrock だけです。"
+            : "起動時に使う接続先を選び、接続先ごとに「起動時に選ばれるモデルと推論強度（規定）」を決めます。"}
         </div>
         {PROVIDERS.map((p) => {
           const cached = catalogs[p];
@@ -405,10 +406,14 @@ export default function SettingsDialog(props: Props) {
           return (
             <fieldset className="group provider-group" key={p}>
               <legend>
-                <label className="check">
-                  <input type="radio" name="provider" checked={settings.provider === p} onChange={() => set({ provider: p })} />
-                  {PROVIDER_LABELS[p]}（起動時の接続先）
-                </label>
+                {BUSINESS ? (
+                  PROVIDER_LABELS[p]
+                ) : (
+                  <label className="check">
+                    <input type="radio" name="provider" checked={settings.provider === p} onChange={() => set({ provider: p })} />
+                    {PROVIDER_LABELS[p]}（起動時の接続先）
+                  </label>
+                )}
               </legend>
               <div className="hint">{PROVIDER_HINT[p]}</div>
               {p === "claudeBedrock" && (
@@ -534,45 +539,49 @@ export default function SettingsDialog(props: Props) {
                 </thead>
                 <tbody>
                   {renderPriceSection("Amazon Bedrock（概算料金）", modelIds, "モデル ID が登録されていません。")}
-                  {renderPriceSection(
-                    "Claude サブスク（API 換算）",
-                    claudeRows,
-                    "",
-                    false,
-                    <tr>
-                      <td>
-                        <input
-                          className="input mono"
-                          aria-label="単価を入れる Claude のモデル名"
-                          placeholder="モデル名を追加"
-                          value={newClaude}
-                          onChange={(e) => setNewClaude(e.target.value)}
-                          onKeyDown={(e) => {
-                            if (e.key === "Enter") {
-                              e.preventDefault();
-                              e.stopPropagation();
-                              addClaudeRow();
-                            }
-                          }}
-                        />
-                      </td>
-                      <td colSpan={3}>
-                        <button type="button" className="btn" onClick={addClaudeRow} disabled={newClaude.trim() === "" || claudeRows.includes(newClaude.trim())}>
-                          追加
-                        </button>
-                      </td>
-                    </tr>,
-                  )}
-                  {renderPriceSection(
-                    "ChatGPT サブスク（API 換算）",
-                    chatGptIds,
-                    chatGptModels ? "モデルがありません。" : "モデル一覧が未取得です。",
-                    true,
-                  )}
+                  {!BUSINESS &&
+                    renderPriceSection(
+                      "Claude サブスク（API 換算）",
+                      claudeRows,
+                      "",
+                      false,
+                      <tr>
+                        <td>
+                          <input
+                            className="input mono"
+                            aria-label="単価を入れる Claude のモデル名"
+                            placeholder="モデル名を追加"
+                            value={newClaude}
+                            onChange={(e) => setNewClaude(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter") {
+                                e.preventDefault();
+                                e.stopPropagation();
+                                addClaudeRow();
+                              }
+                            }}
+                          />
+                        </td>
+                        <td colSpan={3}>
+                          <button type="button" className="btn" onClick={addClaudeRow} disabled={newClaude.trim() === "" || claudeRows.includes(newClaude.trim())}>
+                            追加
+                          </button>
+                        </td>
+                      </tr>,
+                    )}
+                  {!BUSINESS &&
+                    renderPriceSection(
+                      "ChatGPT サブスク（API 換算）",
+                      chatGptIds,
+                      chatGptModels ? "モデルがありません。" : "モデル一覧が未取得です。",
+                      true,
+                    )}
                 </tbody>
               </table>
               <div className="hint">
-                空欄は初期値（薄い文字）を使います。サブスクの金額は、同じ量を API で使った場合の参考額で、実際の請求ではありません。ChatGPT のモデルは初期値がないので、入力と出力を入れたモデルだけ計算します。キャッシュ読込が空欄で初期値もないときは入力単価の 0.1 倍、キャッシュ作成は入力単価の 1.25 倍で計算します。Bedrock の初期値は、us.・jp. などの地域限定の推論プロファイルを 1.1 倍しています。
+                {BUSINESS
+                  ? "空欄は初期値（薄い文字）を使います。キャッシュ読込が空欄で初期値もないときは入力単価の 0.1 倍、キャッシュ作成は入力単価の 1.25 倍で計算します。Bedrock の初期値は、us.・jp. などの地域限定の推論プロファイルを 1.1 倍しています。"
+                  : "空欄は初期値（薄い文字）を使います。サブスクの金額は、同じ量を API で使った場合の参考額で、実際の請求ではありません。ChatGPT のモデルは初期値がないので、入力と出力を入れたモデルだけ計算します。キャッシュ読込が空欄で初期値もないときは入力単価の 0.1 倍、キャッシュ作成は入力単価の 1.25 倍で計算します。Bedrock の初期値は、us.・jp. などの地域限定の推論プロファイルを 1.1 倍しています。"}
               </div>
             </div>
           </div>
