@@ -47,11 +47,58 @@ impl Store {
     pub fn load_settings(&self) -> ConnectionSettings {
         let mut settings: ConnectionSettings = read_json(&self.path("settings.json")).unwrap_or_default();
         settings.migrate();
+        if crate::llm::BUSINESS {
+            settings.restrict_to_bedrock();
+        }
         settings
     }
 
     pub fn save_settings(&self, settings: &ConnectionSettings) -> Result<(), String> {
+        if crate::llm::BUSINESS {
+            let mut settings = settings.clone();
+            settings.restrict_to_bedrock();
+            return write_json(&self.path("settings.json"), &settings);
+        }
         write_json(&self.path("settings.json"), settings)
+    }
+
+    /// Business 版の初回の起動: 通常版の設定フォルダ（`old`）から、Bedrock の設定・料金の設定・
+    /// ルール/プリセット・履歴・Bedrock のモデル一覧を取り込む。サブスクの設定は取り込まない。
+    /// 自分の settings.json が既にあれば何もしない（取り込みは 1 回だけ。取り込む物が無くても settings.json を作る）。
+    /// 戻り値は取り込んだファイル名。
+    pub fn import_from_standard(&self, old: &Path) -> Result<Vec<&'static str>, String> {
+        if self.path("settings.json").exists() {
+            return Ok(Vec::new());
+        }
+        let _ = fs::create_dir_all(&self.dir);
+        let mut imported = Vec::new();
+        let mut settings = ConnectionSettings::default();
+        let old_settings = old.join("settings.json");
+        if old_settings.is_file() {
+            // 読めない（壊れた）ときは何も書かずにエラーにする（次回の起動でもう一度取り込みを試す）。
+            settings = read_json(&old_settings).ok_or("通常版の settings.json を読み取れませんでした。")?;
+            imported.push("settings.json");
+        }
+        settings.migrate();
+        settings.restrict_to_bedrock();
+        for name in ["presets.json", "history.json"] {
+            let (from, to) = (old.join(name), self.path(name));
+            // JSON として読めるものだけ写す（壊れたものは取り込まない）。
+            if from.is_file() && !to.exists() && read_json::<serde_json::Value>(&from).is_some() {
+                fs::copy(&from, &to).map_err(|e| format!("{name} を取り込めませんでした ({e})"))?;
+                imported.push(name);
+            }
+        }
+        if let Some(all) = read_json::<Vec<CachedCatalog>>(&old.join("models.json")) {
+            let bedrock: Vec<CachedCatalog> = all.into_iter().filter(|c| c.provider == Provider::ClaudeBedrock).collect();
+            if !bedrock.is_empty() && !self.path("models.json").exists() {
+                write_json(&self.path("models.json"), &bedrock)?;
+                imported.push("models.json");
+            }
+        }
+        // 最後に settings.json を書く（これがあれば次回からは取り込まない）。
+        write_json(&self.path("settings.json"), &settings)?;
+        Ok(imported)
     }
 
     /// 保存済みのプリセット。初回は同梱プリセットを返す。
@@ -197,6 +244,61 @@ mod tests {
         store.save_catalog(&codex, &ModelCatalog::default()).unwrap();
         assert_eq!(store.cached_catalog(&claude).unwrap().catalog.default_model.as_deref(), Some("sonnet"));
         assert!(store.cached_catalog(&codex).unwrap().catalog.default_model.is_none());
+    }
+
+    #[test]
+    fn business_imports_bedrock_settings_once() {
+        let old = tempfile::tempdir().unwrap();
+        let new = tempfile::tempdir().unwrap();
+        let old_store = Store::new(old.path().to_path_buf());
+        let mut settings = ConnectionSettings { provider: Provider::ChatGptSubscription, ..ConnectionSettings::default() };
+        settings.model = Some("gpt-x".into());
+        settings.bedrock.profile = "user1".into();
+        settings.defaults.claude_bedrock.model = Some("jp.anthropic.m".into());
+        settings.defaults.chat_gpt_subscription.model = Some("gpt-x".into());
+        settings.max_chars = 1234;
+        crate::settings::write_json(&old.path().join("settings.json"), &settings).unwrap();
+        let mut presets = old_store.load_presets();
+        presets.selected_preset_id = presets.presets[1].id.clone();
+        old_store.save_presets(&presets).unwrap();
+        fs::write(old.path().join("history.json"), "[]").unwrap();
+        let codex = ConnectionSettings { provider: Provider::ChatGptSubscription, ..ConnectionSettings::default() };
+        old_store.save_catalog(&codex, &ModelCatalog::default()).unwrap();
+        let bedrock = ConnectionSettings { provider: Provider::ClaudeBedrock, ..settings.clone() };
+        old_store.save_catalog(&bedrock, &ModelCatalog { models: vec![], default_model: Some("m".into()) }).unwrap();
+
+        let store = Store::new(new.path().to_path_buf());
+        let imported = store.import_from_standard(old.path()).unwrap();
+        assert_eq!(imported, ["settings.json", "presets.json", "history.json", "models.json"]);
+        let loaded: ConnectionSettings = read_json(&new.path().join("settings.json")).unwrap();
+        assert_eq!(loaded.provider, Provider::ClaudeBedrock);
+        assert_eq!(loaded.model.as_deref(), Some("jp.anthropic.m"));
+        assert_eq!(loaded.bedrock.profile, "user1");
+        assert_eq!(loaded.max_chars, 1234);
+        assert!(loaded.defaults.chat_gpt_subscription.model.is_none());
+        assert_eq!(store.load_presets().selected_preset_id, presets.selected_preset_id);
+        let models: Vec<CachedCatalog> = read_json(&new.path().join("models.json")).unwrap();
+        assert!(models.iter().all(|c| c.provider == Provider::ClaudeBedrock));
+
+        // 2 回目は何もしない。
+        assert!(store.import_from_standard(old.path()).unwrap().is_empty());
+        // 壊れた settings.json は取り込まず、settings.json も作らない（次回もう一度試す）。
+        let broken = tempfile::tempdir().unwrap();
+        fs::write(broken.path().join("settings.json"), "{").unwrap();
+        fs::write(broken.path().join("history.json"), "[").unwrap();
+        let target = tempfile::tempdir().unwrap();
+        let store2 = Store::new(target.path().to_path_buf());
+        assert!(store2.import_from_standard(broken.path()).is_err());
+        assert!(!target.path().join("settings.json").exists());
+        fs::remove_file(broken.path().join("settings.json")).unwrap();
+        assert!(store2.import_from_standard(broken.path()).unwrap().is_empty());
+        assert!(!target.path().join("history.json").exists());
+        assert!(store.import_from_standard(old.path()).unwrap().is_empty());
+        // 取り込む物が無くても settings.json を作り、次回からは取り込まない。
+        let empty = tempfile::tempdir().unwrap();
+        let fresh = Store::new(empty.path().join("new"));
+        assert!(fresh.import_from_standard(&empty.path().join("none")).unwrap().is_empty());
+        assert!(empty.path().join("new").join("settings.json").is_file());
     }
 
     #[test]

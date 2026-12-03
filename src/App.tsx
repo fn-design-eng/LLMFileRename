@@ -14,6 +14,7 @@ import HistoryDialog from "./components/HistoryDialog";
 import { AboutDialog, RenameConfirmDialog } from "./components/SmallDialogs";
 import { MessageBox, type MessageSpec } from "./components/Dialog";
 import { PROVIDER_LABELS } from "./components/ui";
+import { BUSINESS } from "./edition";
 import UsageDialog from "./components/UsageDialog";
 import TitleBar from "./components/TitleBar";
 
@@ -36,6 +37,17 @@ export default function App() {
     void load();
   }, [load]);
 
+  // 画面と本体の版が食い違うのはビルドの誤り。どちらの接続先も使わせない。
+  if (initial && initial.business !== BUSINESS) {
+    return (
+      <div className="app">
+        <div className="boot">
+          <p>画面と本体の版（通常版・Business 版）が食い違っているため、起動できません。</p>
+          <p className="error-text">配布されたアーカイブから入れ直してください。</p>
+        </div>
+      </div>
+    );
+  }
   if (initial) return <Shell initial={initial} />;
   return (
     <div className="app">

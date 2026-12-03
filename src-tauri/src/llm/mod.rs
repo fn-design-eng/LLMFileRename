@@ -3,27 +3,61 @@
 //! 経路: 本アプリ → ACP（stdio JSON-RPC）→ アダプター（Claude / Codex）→ LLM
 //!       → MCP（ループバック HTTP、Bearer トークン）→ 本アプリ。
 //! Amazon Bedrock だけは、本アプリから InvokeModel を直接呼び、ツールの往復も本アプリで行う（`bedrock.rs`）。
+//!
+//! サブスク接続（ACP・MCP サーバー・Codex の専用フォルダ）は Cargo の feature `subscription`（通常版）でだけ
+//! ビルドに含める。Business 版（`--no-default-features`）の exe にはサブスク接続のコードが入らず、
+//! 接続先は Amazon Bedrock だけになる。
 #![allow(dead_code)]
 
+#[cfg(feature = "subscription")]
 mod acp;
 mod bedrock;
+#[cfg(feature = "subscription")]
 mod codexhome;
 mod login;
+#[cfg(feature = "subscription")]
 mod mcp;
 mod models;
 mod pricing;
+mod tools;
 
-use std::time::Duration;
+use std::{path::PathBuf, time::Duration};
 
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 
 use crate::model::{ConnectionCheck, ConnectionSettings, ModelCatalog, ModelPrice, Provider, TokenUsage};
 
-pub use acp::Launch;
-pub use mcp::{PAGE_TOOL, REGION_TOOL};
-use acp::{Adapter, Applied, Connection, CANCELLED};
+pub use tools::{PAGE_TOOL, REGION_TOOL};
+#[cfg(feature = "subscription")]
+use acp::{Adapter, Applied, Connection};
+#[cfg(feature = "subscription")]
 use mcp::ProposalEndpoint;
+
+pub(crate) const CANCELLED: &str = "命名案の作成を中止しました。";
+
+/// この exe が Business 版（Amazon Bedrock 専用）か。
+pub const BUSINESS: bool = cfg!(not(feature = "subscription"));
+
+/// Business 版で、Bedrock 以外の接続先が渡されたときのエラー。
+pub(crate) const BEDROCK_ONLY: &str = "この版（LLMFileRename Business）は Amazon Bedrock 専用です。サブスク接続には対応していません。";
+
+/// アダプターの起動方法。通常は既定値。テストでは模擬アダプターを指定する。
+#[derive(Clone, Debug)]
+pub struct Launch {
+    /// アダプターの JS ファイル。None なら環境変数または `npm root -g` から探す。
+    pub entry: Option<PathBuf>,
+    /// 起動前にログイン状態（サブスクか）を確認するか。
+    pub check_login: bool,
+    /// テスト用: 専用 CODEX_HOME をこの場所にし、実際の Codex とのログイン同期は行わない。
+    pub codex_home: Option<PathBuf>,
+}
+
+impl Default for Launch {
+    fn default() -> Self {
+        Self { entry: None, check_login: true, codex_home: None }
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct ProposalInput {
@@ -62,6 +96,16 @@ pub(crate) async fn load_models_with(settings: &ConnectionSettings, launch: &Lau
         login::validate_bedrock(settings)?;
         return Ok(models::bedrock_catalog(settings));
     }
+    subscription_catalog(settings, launch).await
+}
+
+#[cfg(not(feature = "subscription"))]
+async fn subscription_catalog(_settings: &ConnectionSettings, _launch: &Launch) -> Result<ModelCatalog, String> {
+    Err(BEDROCK_ONLY.into())
+}
+
+#[cfg(feature = "subscription")]
+async fn subscription_catalog(settings: &ConnectionSettings, launch: &Launch) -> Result<ModelCatalog, String> {
     ensure_login(settings, launch).await?;
     let work = async {
         let mut connection = Connection::spawn(settings, launch).await?;
@@ -118,6 +162,7 @@ async fn ensure_login(settings: &ConnectionSettings, launch: &Launch) -> Result<
 pub struct Agent {
     settings: ConnectionSettings,
     launch: Launch,
+    #[cfg(feature = "subscription")]
     connection: Option<Connection>,
     /// 直前の `propose` のトークン使用量（Bedrock は実際の概算、サブスクは API 換算）。
     last_usage: Option<TokenUsage>,
@@ -134,8 +179,24 @@ impl Agent {
             // Bedrock は Rust から直接呼ぶ（アダプターは起動しない）。
             login::validate_bedrock(settings)?;
             ensure_login(settings, &launch).await?;
-            return Ok(Agent { settings: settings.clone(), launch, connection: None, last_usage: None });
+            return Ok(Agent {
+                settings: settings.clone(),
+                launch,
+                #[cfg(feature = "subscription")]
+                connection: None,
+                last_usage: None,
+            });
         }
+        Self::start_subscription(settings, launch).await
+    }
+
+    #[cfg(not(feature = "subscription"))]
+    async fn start_subscription(_settings: &ConnectionSettings, _launch: Launch) -> Result<Agent, String> {
+        Err(BEDROCK_ONLY.into())
+    }
+
+    #[cfg(feature = "subscription")]
+    async fn start_subscription(settings: &ConnectionSettings, launch: Launch) -> Result<Agent, String> {
         ensure_login(settings, &launch).await?;
         let connection = Connection::spawn(settings, &launch).await?;
         Ok(Agent { settings: settings.clone(), launch, connection: Some(connection), last_usage: None })
@@ -157,15 +218,13 @@ impl Agent {
             }
             outcome
         } else {
-            let endpoint = ProposalEndpoint::start(input.visual.clone()).await?;
-            let outcome = guard(cancel, limit, self.run(&endpoint, &input)).await;
-            self.collect_usage(&input.label, &outcome);
-            outcome
+            self.propose_subscription(&input, cancel, limit).await?
         };
         match outcome {
             Outcome::Done(Ok(proposal)) => Ok(proposal),
             Outcome::Done(Err(error)) => {
                 // 接続が死んでいたら捨てる（次の propose で起動し直す）。
+                #[cfg(feature = "subscription")]
                 if let Some(connection) = self.connection.as_mut() {
                     if !connection.is_alive() {
                         self.connection = None;
@@ -184,8 +243,22 @@ impl Agent {
         }
     }
 
+    #[cfg(not(feature = "subscription"))]
+    async fn propose_subscription(&mut self, _input: &ProposalInput, _cancel: &CancellationToken, _limit: Duration) -> Result<Outcome, String> {
+        Err(BEDROCK_ONLY.into())
+    }
+
+    #[cfg(feature = "subscription")]
+    async fn propose_subscription(&mut self, input: &ProposalInput, cancel: &CancellationToken, limit: Duration) -> Result<Outcome, String> {
+        let endpoint = ProposalEndpoint::start(input.visual.clone()).await?;
+        let outcome = guard(cancel, limit, self.run(&endpoint, input)).await;
+        self.collect_usage(&input.label, &outcome);
+        Ok(outcome)
+    }
+
     /// サブスク接続: アダプターが報告した使用量に API 換算の金額を付け、ログに 1 行残す。
     /// 応答を受け取れなかったとき（中止・制限時間切れ・接続切れ）は、アダプターから数が届かないので残せない。
+    #[cfg(feature = "subscription")]
     fn collect_usage(&mut self, label: &str, outcome: &Outcome) {
         let Some(connection) = self.connection.as_mut() else { return };
         let rows = std::mem::take(&mut connection.observed.usage);
@@ -223,11 +296,13 @@ impl Agent {
     }
 
     async fn discard(&mut self) {
+        #[cfg(feature = "subscription")]
         if let Some(connection) = self.connection.take() {
             connection.shutdown().await;
         }
     }
 
+    #[cfg(feature = "subscription")]
     async fn run(&mut self, endpoint: &ProposalEndpoint, input: &ProposalInput) -> Result<RawProposal, String> {
         if self.connection.is_none() {
             self.connection = Some(Connection::spawn(&self.settings, &self.launch).await?);
@@ -279,7 +354,8 @@ async fn guard(
     }
 }
 
-fn finish(proposed: mcp::Proposed, applied: &Applied, observed_models: &[String]) -> RawProposal {
+#[cfg(feature = "subscription")]
+fn finish(proposed: tools::Proposed, applied: &Applied, observed_models: &[String]) -> RawProposal {
     RawProposal {
         name: proposed.name,
         reason: proposed.reason,
@@ -305,5 +381,6 @@ fn not_registered(rejected: &[String], said: &str) -> String {
     message
 }
 
-#[cfg(test)]
+// 模擬アダプターで ACP の往復を確かめるテスト（サブスク接続のコードがある通常版だけ）。
+#[cfg(all(test, feature = "subscription"))]
 mod tests;

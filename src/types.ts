@@ -191,6 +191,8 @@ export interface AppState {
   presets: RulePreset[];
   selectedPresetId: string;
   version: string;
+  /** 本体が Business 版（Amazon Bedrock 専用）か */
+  business: boolean;
 }
 
 export interface FinishedEvent {

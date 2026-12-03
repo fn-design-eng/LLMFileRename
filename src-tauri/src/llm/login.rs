@@ -2,6 +2,7 @@
 
 use std::{process::Stdio, time::Duration};
 
+#[cfg(feature = "subscription")]
 use serde_json::Value;
 use tokio::{process::Command, time::timeout};
 
@@ -9,6 +10,7 @@ use crate::model::{ConnectionCheck, ConnectionSettings, Provider};
 
 const CHECK_TIMEOUT: Duration = Duration::from_secs(25);
 
+#[cfg(feature = "subscription")]
 /// サブスク接続で子プロセスから必ず外す環境変数（API 課金・別経路に切り替わるもの）。
 pub(crate) const CLAUDE_REMOVED_ENV: &[&str] = &[
     "CLAUDE_CODE_USE_BEDROCK",
@@ -34,6 +36,7 @@ pub(crate) const CLAUDE_REMOVED_ENV: &[&str] = &[
     "IS_SANDBOX",
 ];
 
+#[cfg(feature = "subscription")]
 pub(crate) const CODEX_REMOVED_ENV: &[&str] = &[
     "OPENAI_API_KEY",
     "CODEX_API_KEY",
@@ -79,6 +82,7 @@ pub(crate) fn hide_console(command: &mut Command) {
     let _ = command;
 }
 
+#[cfg(feature = "subscription")]
 struct CliOutput {
     success: bool,
     text: String,
@@ -91,6 +95,7 @@ pub(crate) struct RawOutput {
     pub stderr: String,
 }
 
+#[cfg(feature = "subscription")]
 /// `cmd /c <program> <args>` で CLI を実行する（`.cmd` 形式の導入でも動くように）。
 pub(crate) async fn run_cli_raw<V: AsRef<std::ffi::OsStr>>(
     program: &str,
@@ -149,6 +154,7 @@ async fn run_command<V: AsRef<std::ffi::OsStr>>(
     })
 }
 
+#[cfg(feature = "subscription")]
 async fn run_cli(
     program: &str,
     args: &[&str],
@@ -162,9 +168,13 @@ async fn run_cli(
 
 pub async fn check(settings: &ConnectionSettings) -> ConnectionCheck {
     match settings.provider {
+        #[cfg(feature = "subscription")]
         Provider::ClaudeSubscription => check_claude().await,
+        #[cfg(feature = "subscription")]
         Provider::ChatGptSubscription => check_codex().await,
         Provider::ClaudeBedrock => check_bedrock(settings).await,
+        #[cfg(not(feature = "subscription"))]
+        Provider::ClaudeSubscription | Provider::ChatGptSubscription => ng(super::BEDROCK_ONLY),
     }
 }
 
@@ -176,6 +186,7 @@ fn ok(message: impl Into<String>) -> ConnectionCheck {
     ConnectionCheck { ok: true, message: message.into() }
 }
 
+#[cfg(feature = "subscription")]
 async fn check_claude() -> ConnectionCheck {
     // アダプターに渡すのと同じ環境（API キー系なし）で状態を見る。
     match run_cli("claude", &["auth", "status"], CLAUDE_REMOVED_ENV, &[]).await {
@@ -184,6 +195,7 @@ async fn check_claude() -> ConnectionCheck {
     }
 }
 
+#[cfg(feature = "subscription")]
 /// 出力がサインイン済みに見えても、コマンドが失敗で終わっていれば通さない（サブスクの確認を確実にするため）。
 fn require_success(check: ConnectionCheck, success: bool, command: &str) -> ConnectionCheck {
     if check.ok && !success {
@@ -193,6 +205,7 @@ fn require_success(check: ConnectionCheck, success: bool, command: &str) -> Conn
     }
 }
 
+#[cfg(feature = "subscription")]
 fn judge_claude(text: &str) -> ConnectionCheck {
     let json = text
         .find('{')
@@ -216,6 +229,7 @@ fn judge_claude(text: &str) -> ConnectionCheck {
     }
 }
 
+#[cfg(feature = "subscription")]
 async fn check_codex() -> ConnectionCheck {
     // アプリ専用の CODEX_HOME（通常側のログイン情報を取り込んだもの）で状態を見る。
     // 確認の途中で中止されても（この処理ごと捨てられても）、Lease を手放すときに使用数を戻す。
@@ -231,6 +245,7 @@ async fn check_codex() -> ConnectionCheck {
     }
 }
 
+#[cfg(feature = "subscription")]
 fn judge_codex(text: &str) -> ConnectionCheck {
     if text.contains("Logged in using ChatGPT") {
         ok("Codex にサインイン済みです（ChatGPT アカウント）。")
@@ -278,6 +293,7 @@ async fn check_bedrock(settings: &ConnectionSettings) -> ConnectionCheck {
 mod tests {
     use super::*;
 
+    #[cfg(feature = "subscription")]
     #[test]
     fn claude_requires_subscription_login() {
         assert!(judge_claude(r#"{"loggedIn":true,"authMethod":"claude.ai","subscriptionType":"pro"}"#).ok);
@@ -286,6 +302,7 @@ mod tests {
         assert!(!judge_claude("garbage").ok);
     }
 
+    #[cfg(feature = "subscription")]
     #[test]
     fn codex_requires_chatgpt_login() {
         assert!(judge_codex("Logged in using ChatGPT").ok);

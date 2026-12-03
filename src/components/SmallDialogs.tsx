@@ -1,6 +1,7 @@
 import { Dialog } from "./Dialog";
 import { Icon } from "./Icon";
 import type { Row } from "../rows";
+import { PRODUCT_DESCRIPTION, PRODUCT_NAME } from "../edition";
 
 export function RenameConfirmDialog(props: { rows: Row[]; onOk: () => void; onCancel: () => void }) {
   const { rows } = props;
@@ -69,9 +70,10 @@ export function AboutDialog(props: { version: string; onClose: () => void }) {
       <div className="msgbox-body">
         <Icon name="rename" size={32} />
         <div className="msgbox-text">
-          <strong>LLMFileRename</strong>
+          <strong>{PRODUCT_NAME}</strong>
           {"\n"}バージョン {props.version || "不明"}
-          {"\n\n"}LLM（ChatGPT / Claude / Amazon Bedrock 上の Claude）で、ファイルの中身に応じて自動的にファイル名を付け直します。
+          {"\n\n"}
+          {PRODUCT_DESCRIPTION}
         </div>
       </div>
     </Dialog>

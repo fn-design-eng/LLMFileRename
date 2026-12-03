@@ -137,6 +137,15 @@ pub(crate) fn bedrock_catalog(settings: &ConnectionSettings) -> ModelCatalog {
     ModelCatalog { models, default_model }
 }
 
+/// Bedrock で使うモデル ID（設定の選択 → 登録の先頭）。
+pub(crate) fn bedrock_model(settings: &ConnectionSettings) -> Option<String> {
+    settings
+        .model
+        .clone()
+        .filter(|m| !m.is_empty())
+        .or_else(|| settings.bedrock.model_ids.iter().find(|id| !id.trim().is_empty()).cloned())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

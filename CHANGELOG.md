@@ -1,5 +1,14 @@
 # 変更履歴
 
+## v0.0.1-dev18
+
+- 通常版（`LLMFileRename.exe`）と Business 版（`LLMFileRenameBusiness.exe`、Amazon Bedrock 専用）の 2 つに分けた。
+  - 【Business 版のみ】サブスク接続（Claude・ChatGPT）のコードを exe に含めず、画面にも出さない。設定ファイルを書き換えても、接続先は Amazon Bedrock に固定される。
+  - 【Business 版のみ】設定・履歴は `%APPDATA%\local.llmfilerename.business\` に保存する。初めて起動したとき、通常版（以前の開発版）の設定があれば、Amazon Bedrock の設定・料金の設定・ルールのプリセット・履歴を 1 回だけ取り込む（サブスクの設定は取り込まない）。
+  - タイトルバーとバージョン情報に版の名前（LLMFileRename / LLMFileRename Business）を出す。
+  - 通常版の設定・履歴は、これまでどおりそのまま使える。
+  - 配布アーカイブは版ごとに作る（`LLMFileRename-v…` と `LLMFileRenameBusiness-v…`）。
+
 ## v0.0.1-dev17
 
 - 料金の表示を見やすくした（長すぎて、ウィンドウを大きくしないと最後まで見えなかったため）。

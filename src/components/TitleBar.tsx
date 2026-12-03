@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import iconUrl from "../assets/icon-16.png";
 import { PopupMenu, type MenuEntry } from "./Menu";
+import { PRODUCT_NAME } from "../edition";
 
 function win() {
   try {
@@ -77,7 +78,8 @@ export default function TitleBar({ ruleName }: { ruleName: string }) {
         <img src={iconUrl} width={16} height={16} alt="" draggable={false} />
       </button>
       <span className="tt-text" data-tauri-drag-region>
-        LLMFileRename{ruleName ? ` - ${ruleName}` : ""}
+        {PRODUCT_NAME}
+        {ruleName ? ` - ${ruleName}` : ""}
       </span>
       <div className="tt-btns" onDoubleClick={(e) => e.stopPropagation()}>
         <button type="button" className="tt-btn" aria-label="最小化" title="最小化" tabIndex={-1} onMouseDown={(e) => e.preventDefault()} onClick={minimize}>

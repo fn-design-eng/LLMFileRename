@@ -2,6 +2,17 @@
 
 ファイルの中身を LLM（Claude・ChatGPT）に読ませ、ユーザーが決めたルールに沿ってファイル名を付け直す Windows 用アプリです。
 
+## 2 つの版
+
+| 版 | exe | 接続先 | 想定 |
+|---|---|---|---|
+| 通常版 | `LLMFileRename.exe` | Claude サブスク・ChatGPT サブスク・Amazon Bedrock | 個人での利用 |
+| Business 版 | `LLMFileRenameBusiness.exe` | Amazon Bedrock だけ | 会社での利用 |
+
+Business 版には、サブスク接続のコードが入っていません（画面にも出ません）。社外秘の資料を誤ってサブスク接続で送ることがないようにするためです。
+機能は、接続まわりを除いて 2 つの版で同じで、バージョン番号も共通です。設定・履歴は版ごとに別のフォルダに保存されるので、1 台の PC に両方を入れても混ざりません。
+Business 版を初めて起動したとき、通常版（または以前の開発版）の設定があれば、Amazon Bedrock の設定・料金の設定・ルールのプリセット・履歴を 1 回だけ取り込みます（サブスクの設定は取り込みません）。
+
 ## できること
 
 - PDF・Word・Excel・PowerPoint・テキスト・DXF・DWG・画像（TIFF・PNG・JPEG・BMP・GIF・WebP）の中身をアプリで取り出し、LLM に命名案を作らせます。
@@ -25,7 +36,7 @@ LLM に渡すのはアプリが取り出した本文と画像だけで、LLM に
 
 ## 起動
 
-`LLMFileRename.exe` と同じフォルダに `pdfium.dll` を置きます（PDF の読み取りに使います）。
+`LLMFileRename.exe`（Business 版は `LLMFileRenameBusiness.exe`）と同じフォルダに `pdfium.dll` を置きます（PDF の読み取りに使います）。
 
 ## 開発
 
@@ -36,4 +47,10 @@ npm ci
 npm run tauri dev
 ```
 
-テストは `cargo test`（`src-tauri` で実行）と `npm test` です。PDF のテストには環境変数 `LLMFR_PDFIUM_DLL` に pdfium.dll の絶対パスを設定します。
+Business 版は、Cargo の feature `subscription`（既定で有効）を外し、`src-tauri/tauri.business.conf.json` を重ねてビルドします。
+
+```powershell
+npm run tauri dev -- --config src-tauri/tauri.business.conf.json -- --no-default-features
+```
+
+テストは `cargo test`（`src-tauri` で実行。Business 版は `cargo test --no-default-features`）と `npm test` です。配布アーカイブは `pwsh tools\package.ps1` で 2 つの版の分を作ります。PDF のテストには環境変数 `LLMFR_PDFIUM_DLL` に pdfium.dll の絶対パスを設定します。

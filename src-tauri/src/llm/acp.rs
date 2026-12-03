@@ -22,18 +22,17 @@ use tokio::{
 use uuid::Uuid;
 
 use super::{
-    codexhome,
+    codexhome, Launch,
     login::{hide_console, AWS_REMOVED_ENV, CLAUDE_REMOVED_ENV, CODEX_REMOVED_ENV},
     mcp::{
         ProposalEndpoint, PAGE_TOOL, QUALIFIED_PAGE_TOOL, QUALIFIED_REGION_TOOL, QUALIFIED_TOOL, REGION_TOOL,
         SERVER_NAME, TOOL_NAME,
     },
-    models::{find_option, option_value, option_values, split_model_id},
+    models::{bedrock_model, find_option, option_value, option_values, split_model_id},
 };
 use crate::model::{ConnectionSettings, Provider, TokenUsage};
 
 const START_TIMEOUT: Duration = Duration::from_secs(40);
-pub(crate) const CANCELLED: &str = "命名案の作成を中止しました。";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Adapter {
@@ -75,23 +74,6 @@ impl Adapter {
             Adapter::Claude => "claude",
             Adapter::Codex => "codex",
         }
-    }
-}
-
-/// アダプターの起動方法。通常は既定値。テストでは模擬アダプターを指定する。
-#[derive(Clone, Debug)]
-pub struct Launch {
-    /// アダプターの JS ファイル。None なら環境変数または `npm root -g` から探す。
-    pub entry: Option<PathBuf>,
-    /// 起動前にログイン状態（サブスクか）を確認するか。
-    pub check_login: bool,
-    /// テスト用: 専用 CODEX_HOME をこの場所にし、実際の Codex とのログイン同期は行わない。
-    pub codex_home: Option<PathBuf>,
-}
-
-impl Default for Launch {
-    fn default() -> Self {
-        Self { entry: None, check_login: true, codex_home: None }
     }
 }
 
@@ -890,15 +872,6 @@ fn is_own_tool(title: &str) -> bool {
                 || title == format!("{SERVER_NAME}.{tool}")
                 || title == format!("{SERVER_NAME}/{tool}")
         })
-}
-
-/// Bedrock で使うモデル ID（設定の選択 → 登録の先頭）。
-pub(crate) fn bedrock_model(settings: &ConnectionSettings) -> Option<String> {
-    settings
-        .model
-        .clone()
-        .filter(|m| !m.is_empty())
-        .or_else(|| settings.bedrock.model_ids.iter().find(|id| !id.trim().is_empty()).cloned())
 }
 
 /// 子プロセスの環境変数を整える。**サブスク接続で API 料金が発生しないようにする要**。

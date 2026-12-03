@@ -171,6 +171,18 @@ impl Default for ConnectionSettings {
 }
 
 impl ConnectionSettings {
+    /// Business 版（Amazon Bedrock 専用）: 接続先を Bedrock に固定し、サブスクの選択を消す。
+    /// 設定ファイルを書き換えられても、サブスク接続の設定を持ち込ませない。
+    pub fn restrict_to_bedrock(&mut self) {
+        if self.provider != Provider::ClaudeBedrock {
+            self.provider = Provider::ClaudeBedrock;
+            self.model = self.defaults.claude_bedrock.model.clone();
+            self.effort = self.defaults.claude_bedrock.effort.clone();
+        }
+        self.defaults.claude_subscription = ModelPreference::default();
+        self.defaults.chat_gpt_subscription = ModelPreference::default();
+    }
+
     /// 前の版の保存形式を整える（Bedrock の欄にあった為替レート・単価を `pricing` へ移す）。
     pub fn migrate(&mut self) {
         if let Some(rate) = self.bedrock.usd_jpy.take() {

@@ -1,11 +1,13 @@
 {
   "name": "llm-file-rename",
-  "version": "0.0.1-dev17",
+  "version": "0.0.1-dev18",
   "private": true,
   "type": "module",
   "scripts": {
     "dev": "vite --host 127.0.0.1 --port 1430 --strictPort",
+    "dev:business": "vite --host 127.0.0.1 --port 1430 --strictPort --mode business",
     "build": "tsc --noEmit && vite build",
+    "build:business": "tsc --noEmit && vite build --mode business",
     "test": "vitest run",
     "tauri": "tauri"
   },
