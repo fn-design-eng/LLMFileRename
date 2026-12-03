@@ -91,6 +91,11 @@ mod tiff_fill_order {
     const LONG: u16 = 4;
     /// 1 ページ目の項目の数の上限（壊れたファイルで大きく読まないため）。
     const MAX_ENTRIES: usize = 4096;
+    /// ストリップ・タイルの数の上限（壊れたファイルで大きな表を作らないため）。
+    const MAX_STRIPS: usize = 1_000_000;
+    /// ビット順を直すために丸ごと読むファイルの大きさの上限（白黒の FAX 形式なら十分に小さい。
+    /// 展開した画像の分は別に画像ライブラリの上限がかかるので、合計を抑えるため小さめにする）。
+    const MAX_FILE: u64 = 256 * 1024 * 1024;
 
     #[derive(Clone, Copy)]
     struct Order {
@@ -153,13 +158,21 @@ mod tiff_fill_order {
             return Ok(None);
         }
 
+        // ファイル全体を読む（読み取り中に大きくなっても上限で止める）
+        let too_large = || format!("ビット順を直す TIFF は {} MB までです。", MAX_FILE / 1024 / 1024);
         let size = file.metadata().map_err(open_err)?.len();
-        if size > super::MAX_ALLOC {
-            return Err("画像が大きすぎるため読み取れません。".into());
+        if size > MAX_FILE {
+            return Err(too_large());
         }
         let mut bytes = Vec::with_capacity(size as usize);
         file.seek(SeekFrom::Start(0)).map_err(open_err)?;
-        file.read_to_end(&mut bytes).map_err(open_err)?;
+        (&mut file).take(MAX_FILE + 1).read_to_end(&mut bytes).map_err(open_err)?;
+        if bytes.len() as u64 > MAX_FILE {
+            return Err(too_large());
+        }
+        if bytes.len() < fill.at + 10 {
+            return Ok(None);
+        }
 
         let values = |tag: u16| -> Option<Vec<u64>> {
             let e = entries.iter().find(|e| e.tag == tag)?;
@@ -169,6 +182,9 @@ mod tiff_fill_order {
                 _ => return None,
             };
             let count = e.count as usize;
+            if count > MAX_STRIPS {
+                return None;
+            }
             let len = count.checked_mul(width)?;
             let start = if len <= 4 { e.at + 8 } else { order.u32(bytes.get(e.at + 8..e.at + 12)?) as usize };
             let data = bytes.get(start..start.checked_add(len)?)?;
@@ -181,12 +197,26 @@ mod tiff_fill_order {
                 _ => return Ok(None),
             },
         };
-        for (&offset, &count) in offsets.iter().zip(&counts) {
-            let start = offset as usize;
-            let end = start.saturating_add(count as usize).min(bytes.len());
-            if let Some(part) = bytes.get_mut(start..end) {
-                part.iter_mut().for_each(|b| *b = b.reverse_bits());
+        // 範囲が重なっていると 2 回反転して元に戻るので、重なりをまとめてから 1 回ずつ反転する
+        let mut ranges: Vec<(usize, usize)> = offsets
+            .iter()
+            .zip(&counts)
+            .map(|(&offset, &count)| {
+                let start = (offset as usize).min(bytes.len());
+                (start, start.saturating_add(count as usize).min(bytes.len()))
+            })
+            .filter(|(start, end)| start < end)
+            .collect();
+        ranges.sort_unstable();
+        let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+        for (start, end) in ranges {
+            match merged.last_mut() {
+                Some(last) if start <= last.1 => last.1 = last.1.max(end),
+                _ => merged.push((start, end)),
             }
+        }
+        for (start, end) in merged {
+            bytes[start..end].iter_mut().for_each(|b| *b = b.reverse_bits());
         }
         // FillOrder の値（項目の 8 バイト目からの 2 バイト）を 1 にする
         let one = if order.little { 1u16.to_le_bytes() } else { 1u16.to_be_bytes() };
@@ -348,5 +378,31 @@ mod tests {
         let short = dir.path().join("short.tif");
         std::fs::write(&short, b"II*").unwrap();
         assert!(tiff_fill_order::normalized(&short).unwrap().is_none());
+    }
+
+    #[test]
+    fn broken_tiff_with_reversed_bit_order_does_not_panic() {
+        let dir = tempfile::tempdir().unwrap();
+        let good = bilevel_tiff(true, 2, [[0x80, 0x01], [0xFF, 0x00]]);
+        // 項目 i は 10 + 12 * i バイト目から（6 番目が StripOffsets、9 番目が StripByteCounts）
+        let entry = |i: usize| 10 + 12 * i;
+        let patched = |at: usize, value: u32| {
+            let mut b = good.clone();
+            b[at..at + 4].copy_from_slice(&value.to_le_bytes());
+            b
+        };
+        let cases = [
+            ("IFD がファイルの外", patched(4, 1_000_000)),
+            ("ストリップの数が巨大", patched(entry(9) + 4, u32::MAX)),
+            ("ストリップがファイルの外", patched(entry(6) + 8, 1_000_000)),
+            ("ストリップの長さが巨大", patched(entry(9) + 8, u32::MAX)),
+        ];
+        for (name, bytes) in cases {
+            let path = dir.path().join("broken.tif");
+            std::fs::write(&path, bytes).unwrap();
+            // パニックせず、読めるか、エラーを返す
+            let _ = tiff_fill_order::normalized(&path).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let _ = open(&path);
+        }
     }
 }
