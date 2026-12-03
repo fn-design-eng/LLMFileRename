@@ -123,14 +123,16 @@ foreach ($ed in $editions) {
     Copy-Item -LiteralPath $pdfiumLic -Destination (Join-Path $stage 'pdfium-licenses') -Recurse
     Copy-Item -LiteralPath (Join-Path $root 'LICENSE') -Destination (Join-Path $stage 'LICENSE.txt')
 
-    python (Join-Path $PSScriptRoot 'third_party_licenses.py') (Join-Path $stage 'THIRD_PARTY_LICENSES.txt')
+    python (Join-Path $PSScriptRoot 'third_party_licenses.py') (Join-Path $stage 'THIRD_PARTY_LICENSES.txt') --edition ($ed.Key.ToLowerInvariant())
     if ($LASTEXITCODE -ne 0) { throw 'THIRD_PARTY_LICENSES.txt の生成に失敗しました。' }
 
-    $guide = Join-Path $root 'docs\LLMFileRename_使い方ガイド.pptx'
+    # 使い方ガイドは版ごとに別（docs\<版の名前>_使い方ガイド.pptx）
+    $guideName = "$($ed.Name)_使い方ガイド.pptx"
+    $guide = Join-Path $root "docs\$guideName"
     if (Test-Path -LiteralPath $guide) {
         Copy-Item -LiteralPath $guide -Destination $stage
     } else {
-        Write-Warning '使い方ガイド (docs\LLMFileRename_使い方ガイド.pptx) が無いため、アーカイブに含めません。'
+        Write-Warning "使い方ガイド (docs\$guideName) が無いため、アーカイブに含めません。"
     }
 
     $presets = Join-Path $root 'presets'
