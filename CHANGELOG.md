@@ -1,5 +1,9 @@
 # 変更履歴
 
+## v0.0.2-dev1
+
+- ビット順が逆向き（FillOrder=2）に記録された TIFF を読めるようにした（v0.0.1 では「画像を読み取れませんでした: Decode Error」になっていた）。複合機・FAX でよく使われる白黒の CCITT 圧縮の TIFF に多い形式。メモリー上でビット順を直してから読み、ファイル自体は変更しない。
+
 ## v0.0.1
 
 最初の正式版です。通常版（`LLMFileRename`、Claude・ChatGPT のサブスク接続）と Business 版（`LLMFileRenameBusiness`、Amazon Bedrock 専用）の 2 つで出します。開発版（v0.0.1-dev1〜dev20）の内容をまとめたもので、主な機能は次のとおりです。
