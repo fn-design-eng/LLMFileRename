@@ -4,13 +4,19 @@
 //!       → MCP（ループバック HTTP、Bearer トークン）→ 本アプリ。
 //! Amazon Bedrock だけは、本アプリから InvokeModel を直接呼び、ツールの往復も本アプリで行う（`bedrock.rs`）。
 //!
-//! サブスク接続（ACP・MCP サーバー・Codex の専用フォルダ）は Cargo の feature `subscription`（通常版）でだけ
-//! ビルドに含める。Business 版（`--no-default-features`）の exe にはサブスク接続のコードが入らず、
-//! 接続先は Amazon Bedrock だけになる。
+//! 版ごとに、使う接続のコードだけをビルドに含める（Cargo の feature。どちらか片方だけ）。
+//! - `subscription`（通常版）: サブスク接続（ACP・MCP サーバー・Codex の専用フォルダ）だけ。Bedrock のコードは入らない。
+//! - `bedrock`（Business 版）: Amazon Bedrock 直結だけ。サブスク接続のコードは入らない。
 #![allow(dead_code)]
+
+#[cfg(all(feature = "subscription", feature = "bedrock"))]
+compile_error!("feature `subscription`（通常版）と `bedrock`（Business 版）は、どちらか片方だけを有効にしてください。");
+#[cfg(not(any(feature = "subscription", feature = "bedrock")))]
+compile_error!("feature `subscription`（通常版）か `bedrock`（Business 版）のどちらかを有効にしてください。");
 
 #[cfg(feature = "subscription")]
 mod acp;
+#[cfg(feature = "bedrock")]
 mod bedrock;
 #[cfg(feature = "subscription")]
 mod codexhome;
@@ -37,10 +43,13 @@ use mcp::ProposalEndpoint;
 pub(crate) const CANCELLED: &str = "命名案の作成を中止しました。";
 
 /// この exe が Business 版（Amazon Bedrock 専用）か。
-pub const BUSINESS: bool = cfg!(not(feature = "subscription"));
+pub const BUSINESS: bool = cfg!(feature = "bedrock");
 
 /// Business 版で、Bedrock 以外の接続先が渡されたときのエラー。
 pub(crate) const BEDROCK_ONLY: &str = "この版（LLMFileRename Business）は Amazon Bedrock 専用です。サブスク接続には対応していません。";
+
+/// 通常版で、Amazon Bedrock が渡されたときのエラー。
+pub(crate) const SUBSCRIPTION_ONLY: &str = "この版（LLMFileRename）はサブスク接続専用です。Amazon Bedrock は LLMFileRename Business で使えます。";
 
 /// アダプターの起動方法。通常は既定値。テストでは模擬アダプターを指定する。
 #[derive(Clone, Debug)]
@@ -92,11 +101,21 @@ pub async fn load_models(settings: &ConnectionSettings) -> Result<ModelCatalog, 
 
 pub(crate) async fn load_models_with(settings: &ConnectionSettings, launch: &Launch) -> Result<ModelCatalog, String> {
     if settings.provider == Provider::ClaudeBedrock {
-        // Bedrock は設定のモデル ID 一覧を使う（アダプターは起動しない）。
-        login::validate_bedrock(settings)?;
-        return Ok(models::bedrock_catalog(settings));
+        return bedrock_catalog(settings);
     }
     subscription_catalog(settings, launch).await
+}
+
+/// Bedrock は設定のモデル ID 一覧を使う（アダプターは起動しない）。
+#[cfg(feature = "bedrock")]
+fn bedrock_catalog(settings: &ConnectionSettings) -> Result<ModelCatalog, String> {
+    login::validate_bedrock(settings)?;
+    Ok(models::bedrock_catalog(settings))
+}
+
+#[cfg(not(feature = "bedrock"))]
+fn bedrock_catalog(_settings: &ConnectionSettings) -> Result<ModelCatalog, String> {
+    Err(SUBSCRIPTION_ONLY.into())
 }
 
 #[cfg(not(feature = "subscription"))]
@@ -109,7 +128,7 @@ async fn subscription_catalog(settings: &ConnectionSettings, launch: &Launch) ->
     ensure_login(settings, launch).await?;
     let work = async {
         let mut connection = Connection::spawn(settings, launch).await?;
-        let created = connection.new_session(settings, None).await;
+        let created = connection.new_session(None).await;
         let catalog = created.map(|result| match connection.adapter() {
             Adapter::Claude => models::claude_catalog(&result),
             Adapter::Codex => models::codex_catalog(&result),
@@ -127,7 +146,9 @@ async fn subscription_catalog(settings: &ConnectionSettings, launch: &Launch) ->
 }
 
 /// 保存済みのモデル一覧を返す前に整える（前の版で保存した Bedrock の一覧には推論強度の選択肢が無い）。
+#[cfg_attr(not(feature = "bedrock"), allow(unused_variables))]
 pub fn refresh_cached_catalog(provider: Provider, catalog: &mut ModelCatalog) {
+    #[cfg(feature = "bedrock")]
     if provider == Provider::ClaudeBedrock {
         for model in &mut catalog.models {
             model.efforts = models::bedrock_efforts();
@@ -176,18 +197,22 @@ impl Agent {
 
     pub(crate) async fn start_with(settings: &ConnectionSettings, launch: Launch) -> Result<Agent, String> {
         if settings.provider == Provider::ClaudeBedrock {
-            // Bedrock は Rust から直接呼ぶ（アダプターは起動しない）。
-            login::validate_bedrock(settings)?;
-            ensure_login(settings, &launch).await?;
-            return Ok(Agent {
-                settings: settings.clone(),
-                launch,
-                #[cfg(feature = "subscription")]
-                connection: None,
-                last_usage: None,
-            });
+            return Self::start_bedrock(settings, launch).await;
         }
         Self::start_subscription(settings, launch).await
+    }
+
+    /// Bedrock は Rust から直接呼ぶ（アダプターは起動しない）。
+    #[cfg(feature = "bedrock")]
+    async fn start_bedrock(settings: &ConnectionSettings, launch: Launch) -> Result<Agent, String> {
+        login::validate_bedrock(settings)?;
+        ensure_login(settings, &launch).await?;
+        Ok(Agent { settings: settings.clone(), launch, last_usage: None })
+    }
+
+    #[cfg(not(feature = "bedrock"))]
+    async fn start_bedrock(_settings: &ConnectionSettings, _launch: Launch) -> Result<Agent, String> {
+        Err(SUBSCRIPTION_ONLY.into())
     }
 
     #[cfg(not(feature = "subscription"))]
@@ -208,15 +233,7 @@ impl Agent {
         let limit = Duration::from_secs(self.settings.timeout_secs.max(1));
         self.last_usage = None;
         let outcome = if self.settings.provider == Provider::ClaudeBedrock {
-            let settings = self.settings.clone();
-            let shared = std::sync::Arc::new(std::sync::Mutex::new(TokenUsage::default()));
-            let outcome = guard(cancel, limit, bedrock::propose(&settings, &input, shared.clone())).await;
-            // 失敗・中止・制限時間切れでも、それまでに使った分を残す。
-            let usage = shared.lock().map(|u| u.clone()).unwrap_or_default();
-            if usage.calls > 0 {
-                self.last_usage = Some(usage);
-            }
-            outcome
+            self.propose_bedrock(&input, cancel, limit).await?
         } else {
             self.propose_subscription(&input, cancel, limit).await?
         };
@@ -241,6 +258,24 @@ impl Agent {
                 Err(format!("制限時間（{}秒）内に命名案が得られませんでした。", limit.as_secs()))
             }
         }
+    }
+
+    #[cfg(feature = "bedrock")]
+    async fn propose_bedrock(&mut self, input: &ProposalInput, cancel: &CancellationToken, limit: Duration) -> Result<Outcome, String> {
+        let settings = self.settings.clone();
+        let shared = std::sync::Arc::new(std::sync::Mutex::new(TokenUsage::default()));
+        let outcome = guard(cancel, limit, bedrock::propose(&settings, input, shared.clone())).await;
+        // 失敗・中止・制限時間切れでも、それまでに使った分を残す。
+        let usage = shared.lock().map(|u| u.clone()).unwrap_or_default();
+        if usage.calls > 0 {
+            self.last_usage = Some(usage);
+        }
+        Ok(outcome)
+    }
+
+    #[cfg(not(feature = "bedrock"))]
+    async fn propose_bedrock(&mut self, _input: &ProposalInput, _cancel: &CancellationToken, _limit: Duration) -> Result<Outcome, String> {
+        Err(SUBSCRIPTION_ONLY.into())
     }
 
     #[cfg(not(feature = "subscription"))]
@@ -309,7 +344,7 @@ impl Agent {
         }
         let settings = self.settings.clone();
         let connection = self.connection.as_mut().expect("connection");
-        let created = connection.new_session(&settings, Some(endpoint)).await?;
+        let created = connection.new_session(Some(endpoint)).await?;
         let applied = connection.apply_selection(&settings, &created).await?;
         let stop = connection.prompt(&input.prompt, &input.images).await;
         // 実際のモデル名は、使用量の集計（collect_usage）でも使うので取り出さずに写す（そちらで空にする）。

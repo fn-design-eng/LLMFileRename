@@ -142,7 +142,10 @@ export default function SettingsDialog(props: Props) {
     setAddedClaude((cur) => [...cur, id]);
     setNewClaude("");
   };
-  const defIds = useMemo(() => Array.from(new Set([...modelIds, ...claudeRows])), [modelIds, claudeRows]);
+  // 版ごとに表に出す行: 通常版はサブスク（Claude・ChatGPT）、Business 版は Bedrock だけ。
+  const bedrockRows = useMemo(() => (BUSINESS ? modelIds : []), [modelIds]);
+  const subscriptionRows = useMemo(() => (BUSINESS ? [] : claudeRows), [claudeRows]);
+  const defIds = useMemo(() => Array.from(new Set([...bedrockRows, ...subscriptionRows])), [bedrockRows, subscriptionRows]);
   const defIdsKey = defIds.join("\n");
 
   useEffect(() => {
@@ -190,8 +193,11 @@ export default function SettingsDialog(props: Props) {
     });
     setDirty(true);
   };
-  // 表に出ているモデル（Bedrock・Claude・ChatGPT）
-  const shownIds = useMemo(() => new Set([...modelIds, ...claudeRows, ...chatGptIds]), [modelIds, claudeRows, chatGptIds]);
+  // 表に出ているモデル（通常版は Claude・ChatGPT、Business 版は Bedrock）
+  const shownIds = useMemo(
+    () => new Set([...bedrockRows, ...subscriptionRows, ...(BUSINESS ? [] : chatGptIds)]),
+    [bedrockRows, subscriptionRows, chatGptIds],
+  );
   const priceInvalid = Array.from(shownIds).some((id) => priceTextInvalid(priceTexts.get(id)));
   const usdJpyValue = parseUsdJpy(usdJpyText);
 
@@ -538,7 +544,7 @@ export default function SettingsDialog(props: Props) {
                   </tr>
                 </thead>
                 <tbody>
-                  {renderPriceSection("Amazon Bedrock（概算料金）", modelIds, "モデル ID が登録されていません。")}
+                  {BUSINESS && renderPriceSection("Amazon Bedrock（概算料金）", modelIds, "モデル ID が登録されていません。")}
                   {!BUSINESS &&
                     renderPriceSection(
                       "Claude サブスク（API 換算）",
@@ -581,7 +587,7 @@ export default function SettingsDialog(props: Props) {
               <div className="hint">
                 {BUSINESS
                   ? "空欄は初期値（薄い文字）を使います。キャッシュ読込が空欄で初期値もないときは入力単価の 0.1 倍、キャッシュ作成は入力単価の 1.25 倍で計算します。Bedrock の初期値は、us.・jp. などの地域限定の推論プロファイルを 1.1 倍しています。"
-                  : "空欄は初期値（薄い文字）を使います。サブスクの金額は、同じ量を API で使った場合の参考額で、実際の請求ではありません。ChatGPT のモデルは初期値がないので、入力と出力を入れたモデルだけ計算します。キャッシュ読込が空欄で初期値もないときは入力単価の 0.1 倍、キャッシュ作成は入力単価の 1.25 倍で計算します。Bedrock の初期値は、us.・jp. などの地域限定の推論プロファイルを 1.1 倍しています。"}
+                  : "空欄は初期値（薄い文字）を使います。サブスクの金額は、同じ量を API で使った場合の参考額で、実際の請求ではありません。ChatGPT のモデルは初期値がないので、入力と出力を入れたモデルだけ計算します。キャッシュ読込が空欄で初期値もないときは入力単価の 0.1 倍、キャッシュ作成は入力単価の 1.25 倍で計算します。"}
               </div>
             </div>
           </div>

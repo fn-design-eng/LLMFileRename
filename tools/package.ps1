@@ -26,13 +26,14 @@ foreach ($line in Get-Content -LiteralPath (Join-Path $root 'src-tauri\Cargo.tom
 if (-not $version) { throw 'src-tauri\Cargo.toml からバージョンを読み取れませんでした。' }
 Write-Host "バージョン: $version"
 
-# 版ごとの設定。Business 版はサブスク接続のコードを含めず（--no-default-features）、識別子・製品名を分ける
+# 版ごとの設定。通常版はサブスク接続だけ（既定の feature subscription）、Business 版は Amazon Bedrock だけ
+# （--no-default-features --features bedrock）で、使わない側の接続のコードを含めない。Business 版は識別子・製品名も分ける
 # （tauri.business.conf.json）。通常版の exe を上書きしないよう、ビルドの出力先も分ける。
 $editions = @(
     [pscustomobject]@{ Key = 'Standard'; Name = 'LLMFileRename'; TargetDir = (Join-Path $root 'src-tauri\target'); Args = @() },
     [pscustomobject]@{
         Key = 'Business'; Name = 'LLMFileRenameBusiness'; TargetDir = (Join-Path $root 'src-tauri\target\business')
-        Args = @('--config', (Join-Path $root 'src-tauri\tauri.business.conf.json'), '--', '--no-default-features')
+        Args = @('--config', (Join-Path $root 'src-tauri\tauri.business.conf.json'), '--', '--no-default-features', '--features', 'bedrock')
     }
 ) | Where-Object { $Edition -eq 'All' -or $_.Key -eq $Edition }
 
@@ -47,16 +48,18 @@ function Invoke-EditionBuild($ed) {
     }
 }
 
-# exe が版どおりにビルドされているかを確かめる（Business 版にサブスク接続のコードが入っていないこと）。
-# サブスク接続のコードにだけある文字列で見分ける。
+# exe が版どおりにビルドされているかを確かめる（使わない側の接続のコードが入っていないこと）。
+# それぞれの接続のコードにだけある文字列で見分ける。
 function Assert-Edition($ed, $exe) {
     $text = [System.Text.Encoding]::Latin1.GetString([System.IO.File]::ReadAllBytes($exe))
     $subscription = @('LLMFR_ADAPTER_KIND', 'claude-agent-acp', 'mcp__llmfr__') | Where-Object { $text.Contains($_) }
+    $bedrock = @('export-credentials', 'bedrock-runtime') | Where-Object { $text.Contains($_) }
     $hasBusinessId = $text.Contains('local.llmfilerename.business')
     if ($ed.Key -eq 'Business') {
         if ($subscription) { throw "Business 版の exe にサブスク接続のコードが含まれています（$($subscription -join ', ')）。ビルドの指定を確かめてください。" }
-        if (-not $hasBusinessId) { throw 'Business 版の exe に Business 版の識別子が含まれていません。ビルドの指定を確かめてください。' }
+        if (-not $bedrock -or -not $hasBusinessId) { throw 'Business 版の exe が Business 版としてビルドされていません。ビルドの指定を確かめてください。' }
     } else {
+        if ($bedrock) { throw "通常版の exe に Amazon Bedrock のコードが含まれています（$($bedrock -join ', ')）。ビルドの指定を確かめてください。" }
         if (-not $subscription -or $hasBusinessId) { throw '通常版の exe が通常版としてビルドされていません。ビルドの指定を確かめてください。' }
     }
 }

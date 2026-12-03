@@ -171,8 +171,28 @@ impl Default for ConnectionSettings {
 }
 
 impl ConnectionSettings {
+    /// 版に合わない接続先を直す（通常版はサブスクだけ、Business 版は Bedrock だけ）。
+    pub fn restrict_to_edition(&mut self) {
+        #[cfg(feature = "subscription")]
+        self.restrict_to_subscription();
+        #[cfg(feature = "bedrock")]
+        self.restrict_to_bedrock();
+    }
+
+    /// 通常版（サブスク接続専用）: 接続先が Bedrock なら Claude サブスクに切り替える。
+    /// Bedrock の欄は消さない（Business 版を初めて起動したときに、ここから取り込めるように）。
+    #[cfg(feature = "subscription")]
+    pub fn restrict_to_subscription(&mut self) {
+        if self.provider == Provider::ClaudeBedrock {
+            self.provider = Provider::ClaudeSubscription;
+            self.model = self.defaults.claude_subscription.model.clone();
+            self.effort = self.defaults.claude_subscription.effort.clone();
+        }
+    }
+
     /// Business 版（Amazon Bedrock 専用）: 接続先を Bedrock に固定し、サブスクの選択を消す。
     /// 設定ファイルを書き換えられても、サブスク接続の設定を持ち込ませない。
+    #[cfg(feature = "bedrock")]
     pub fn restrict_to_bedrock(&mut self) {
         if self.provider != Provider::ClaudeBedrock {
             self.provider = Provider::ClaudeBedrock;

@@ -175,12 +175,15 @@ async fn times_out_then_restarts_and_supports_cancellation() {
 }
 
 #[tokio::test]
-async fn start_refuses_when_the_login_check_fails() {
-    // Bedrock の設定が空なら、アダプターを起動する前に拒否する。
+async fn standard_edition_refuses_bedrock() {
+    // 通常版はサブスク接続専用。Bedrock は、設定が書き換えられていても起動・確認・一覧の取得をしない。
     let settings = ConnectionSettings { provider: Provider::ClaudeBedrock, ..Default::default() };
-    let launch = Launch { check_login: true, ..mock() };
-    let error = Agent::start_with(&settings, launch).await.err().unwrap();
-    assert!(error.contains("プロファイル"), "{error}");
+    let launch = Launch { check_login: false, ..mock() };
+    let error = Agent::start_with(&settings, launch.clone()).await.err().unwrap();
+    assert_eq!(error, SUBSCRIPTION_ONLY);
+    assert!(!check_connection(&settings).await.ok);
+    assert_eq!(load_models_with(&settings, &launch).await.unwrap_err(), SUBSCRIPTION_ONLY);
+    assert!(Connection::spawn(&settings, &launch).await.is_err());
 }
 
 #[tokio::test]

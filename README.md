@@ -6,11 +6,12 @@
 
 | 版 | exe | 接続先 | 想定 |
 |---|---|---|---|
-| 通常版 | `LLMFileRename.exe` | Claude サブスク・ChatGPT サブスク・Amazon Bedrock | 個人での利用 |
+| 通常版 | `LLMFileRename.exe` | Claude サブスク・ChatGPT サブスク | 個人での利用 |
 | Business 版 | `LLMFileRenameBusiness.exe` | Amazon Bedrock だけ | 会社での利用 |
 
-Business 版には、サブスク接続のコードが入っていません（画面にも出ません）。社外秘の資料を誤ってサブスク接続で送ることがないようにするためです。
+通常版には Amazon Bedrock の、Business 版にはサブスク接続のコードが入っていません（画面にも出ません）。Business 版は、社外秘の資料を誤ってサブスク接続で送ることがないようにするための版です。
 機能は、接続まわりを除いて 2 つの版で同じで、バージョン番号も共通です。設定・履歴は版ごとに別のフォルダに保存されるので、1 台の PC に両方を入れても混ざりません。
+通常版では、以前の開発版で接続先を Amazon Bedrock にしていた場合、Claude サブスクに切り替わります（Bedrock の設定は消さずに残します）。
 Business 版を初めて起動したとき、通常版（または以前の開発版）の設定があれば、Amazon Bedrock の設定・料金の設定・ルールのプリセット・履歴を 1 回だけ取り込みます（サブスクの設定は取り込みません）。
 
 ## できること
@@ -47,10 +48,10 @@ npm ci
 npm run tauri dev
 ```
 
-Business 版は、Cargo の feature `subscription`（既定で有効）を外し、`src-tauri/tauri.business.conf.json` を重ねてビルドします。
+Business 版は、Cargo の feature を `subscription`（既定）から `bedrock` に替え、`src-tauri/tauri.business.conf.json` を重ねてビルドします。
 
 ```powershell
-npm run tauri dev -- --config src-tauri/tauri.business.conf.json -- --no-default-features
+npm run tauri dev -- --config src-tauri/tauri.business.conf.json -- --no-default-features --features bedrock
 ```
 
-テストは `cargo test`（`src-tauri` で実行。Business 版は `cargo test --no-default-features`）と `npm test` です。配布アーカイブは `pwsh tools\package.ps1` で 2 つの版の分を作ります。PDF のテストには環境変数 `LLMFR_PDFIUM_DLL` に pdfium.dll の絶対パスを設定します。
+テストは `cargo test`（`src-tauri` で実行。Business 版は `cargo test --no-default-features --features bedrock`）と `npm test` です。配布アーカイブは `pwsh tools\package.ps1` で 2 つの版の分を作ります。PDF のテストには環境変数 `LLMFR_PDFIUM_DLL` に pdfium.dll の絶対パスを設定します。

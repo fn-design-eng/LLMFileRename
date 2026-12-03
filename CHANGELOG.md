@@ -1,5 +1,12 @@
 # 変更履歴
 
+## v0.0.1-dev19
+
+- 【通常版のみ】Amazon Bedrock を外し、サブスク接続（Claude・ChatGPT）専用にした（dev18 では通常版に Bedrock が残っていた）。
+  - Amazon Bedrock のコード（Bedrock 直結・AWS の署名・AWS CLI の呼び出し）を exe に含めず、設定画面の Bedrock の欄と料金表の Bedrock の行も出さない。
+  - 以前の開発版で接続先を Bedrock にしていた場合は、Claude サブスクに切り替える。設定ファイルの Bedrock の欄は消さずに残す（Business 版を初めて起動したときに取り込めるように）。
+- ビルドの切り替えを `subscription`（通常版）と `bedrock`（Business 版）の 2 つにし、片方だけでビルドされるようにした。配布アーカイブを作るときに、使わない側の接続のコードが exe に入っていないかを確かめる。
+
 ## v0.0.1-dev18
 
 - 通常版（`LLMFileRename.exe`）と Business 版（`LLMFileRenameBusiness.exe`、Amazon Bedrock 専用）の 2 つに分けた。
