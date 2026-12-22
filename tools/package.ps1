@@ -37,14 +37,67 @@ $editions = @(
     }
 ) | Where-Object { $Edition -eq 'All' -or $_.Key -eq $Edition }
 
+# どの環境でビルドしても同じ表記になるよう、ソースのパスを短い名前にそろえる rustc の指定。
+# 後の指定ほど優先されるので、広いフォルダから順に並べる。
+function Get-RemapFlags {
+    $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
+    $rustupHome = if ($env:RUSTUP_HOME) { $env:RUSTUP_HOME } else { Join-Path $env:USERPROFILE '.rustup' }
+    @(
+        "--remap-path-prefix=$($env:USERPROFILE)=home"
+        "--remap-path-prefix=$root=app"
+        "--remap-path-prefix=$rustupHome=rustup"
+        "--remap-path-prefix=$cargoHome=cargo"
+    )
+}
+
 function Invoke-EditionBuild($ed) {
     $saved = $env:CARGO_TARGET_DIR
+    $savedFlags = $env:CARGO_ENCODED_RUSTFLAGS
     try {
         $env:CARGO_TARGET_DIR = $ed.TargetDir
+        $env:CARGO_ENCODED_RUSTFLAGS = (Get-RemapFlags) -join [char]0x1f
         npm run tauri build -- --no-bundle @($ed.Args)
         if ($LASTEXITCODE -ne 0) { throw "$($ed.Name) のビルドに失敗しました (終了コード $LASTEXITCODE)。" }
     } finally {
         $env:CARGO_TARGET_DIR = $saved
+        $env:CARGO_ENCODED_RUSTFLAGS = $savedFlags
+    }
+}
+
+# 配布するファイルに、ビルド環境に依存するパスが残っていないことを確かめる。
+# 区切りは \ / \\、文字コードは UTF-8 と UTF-16、大文字・小文字は区別しない。Office の文書は展開して調べる。
+function Assert-PortablePaths($dir) {
+    $latin1 = [System.Text.Encoding]::Latin1
+    $user = Split-Path $env:USERPROFILE -Leaf
+    $patterns = foreach ($sep in @('\', '/', '\\')) {
+        foreach ($enc in @([System.Text.Encoding]::UTF8, [System.Text.Encoding]::Unicode)) {
+            $latin1.GetString($enc.GetBytes("Users$sep$user"))
+        }
+    }
+    $check = {
+        param($name, [byte[]]$bytes)
+        $text = $latin1.GetString($bytes)
+        foreach ($pattern in $patterns) {
+            if ($text.IndexOf($pattern, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+                throw "配布するファイルに、ビルド環境に依存するパスが残っています: $name"
+            }
+        }
+    }
+    foreach ($file in Get-ChildItem -LiteralPath $dir -Recurse -File) {
+        & $check $file.Name ([System.IO.File]::ReadAllBytes($file.FullName))
+        if ($file.Extension -in @('.pptx', '.docx', '.xlsx', '.zip')) {
+            $archive = [System.IO.Compression.ZipFile]::OpenRead($file.FullName)
+            try {
+                foreach ($entry in $archive.Entries) {
+                    $stream = $entry.Open()
+                    $memory = [System.IO.MemoryStream]::new()
+                    try { $stream.CopyTo($memory) } finally { $stream.Dispose() }
+                    & $check "$($file.Name) / $($entry.FullName)" $memory.ToArray()
+                }
+            } finally {
+                $archive.Dispose()
+            }
+        }
     }
 }
 
@@ -146,6 +199,8 @@ foreach ($ed in $editions) {
     if (Test-Path -LiteralPath $samples) {
         Copy-Item -LiteralPath $samples -Destination (Join-Path $stage 'samples') -Recurse
     }
+
+    Assert-PortablePaths $stage
 
     # 4. アーカイブ作成（解凍すると版のフォルダ（LLMFileRename\ または LLMFileRenameBusiness\）が 1 つできる）
     # まず別名（.new）で両方を作り、両方できてから置き換える（途中で失敗しても既存のアーカイブは残る）。
